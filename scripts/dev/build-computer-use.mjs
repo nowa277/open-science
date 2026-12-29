@@ -53,17 +53,35 @@ sign();
 
 /** Universal, because the helper is exec'd by whichever architecture the agent
  *  runtime happens to be, and a mismatch reads to the user as "computer use does
- *  not work on this Mac". */
+ *  not work on this Mac".
+ *
+ *  SwiftPM's default build system (swiftbuild, Xcode 27) writes every --triple
+ *  into the same Products directory, so each slice is copied out before the
+ *  next build overwrites it. `--show-bin-path` is the path that layout actually
+ *  used, including the older per-triple `.build/<triple>/release` folders. */
 function buildUniversalHelper() {
   const triples = ["arm64-apple-macosx", "x86_64-apple-macosx"];
-  const built = triples.map((triple) => {
-    run("swift", ["build", "-c", "release", "--package-path", packagePath, "--triple", triple]);
-    return path.join(packagePath, ".build", triple, "release", "osd-computer-use-macos");
-  });
-  rmSync(appPath, { recursive: true, force: true });
-  mkdirSync(path.dirname(executablePath), { recursive: true });
-  run("lipo", ["-create", ...built, "-output", executablePath]);
-  chmodSync(executablePath, 0o755);
+  const scratch = mkdtempSync(path.join(tmpdir(), "osd-computer-use-"));
+  try {
+    const built = triples.map((triple) => {
+      const args = ["build", "-c", "release", "--package-path", packagePath, "--triple", triple];
+      run("swift", args);
+      const shown = spawnSync("swift", [...args, "--show-bin-path"], { encoding: "utf8" });
+      if (shown.status !== 0 || !shown.stdout.trim()) {
+        throw new Error(`could not resolve the ${triple} computer-use binary`);
+      }
+      const source = path.join(shown.stdout.trim(), "osd-computer-use-macos");
+      const copy = path.join(scratch, `${triple}-osd-computer-use-macos`);
+      copyFileSync(source, copy);
+      return copy;
+    });
+    rmSync(appPath, { recursive: true, force: true });
+    mkdirSync(path.dirname(executablePath), { recursive: true });
+    run("lipo", ["-create", ...built, "-output", executablePath]);
+    chmodSync(executablePath, 0o755);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 function writeBundle() {

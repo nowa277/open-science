@@ -1,8 +1,8 @@
-# Open Science (desktop)
+# Open Science Desktop
 
-Brand name: **Open Science** — "An open AI workbench for scientists. Your research
-partner for rigorous science." (Bundle identifier stays `com.ai4s.workbench` and
-internal `@ai4s/*` package names are unchanged — display branding only.)
+Brand name: **Open Science Desktop** — "Local-first, model-agnostic AI research
+workbench for macOS, Windows & Linux." Formerly Open Science. Bundle identifier stays
+`com.ai4s.workbench` and internal `@ai4s/*` package names are unchanged.
 
 Project rules and working context for AI agents (Claude Code, Cursor, Codex, etc.).
 `CLAUDE.md` is a symlink to this file — edit only `AGENTS.md`.
@@ -18,8 +18,9 @@ Keep it **simple, explicit, clear, complete**.
 
 ## What this project is
 
-An open-source, local-first, model-agnostic, reproducible AI research workbench
-for macOS and Windows. See `README.md`, `docs/PRD.md`, and `docs/TECHNICAL_DESIGN.md`.
+An open-source, local-first, model-agnostic, reproducible AI research desktop
+for macOS, Windows, and Linux. See `README.md`, `docs/PRD.md`, and
+`docs/TECHNICAL_DESIGN.md`.
 
 Recommended stack: **Tauri 2 + React + TypeScript + Vite**, Tailwind + Radix UI,
 **OpenCode** as the agent runtime (bundled single-binary sidecar; HTTP + SSE API),
@@ -29,7 +30,11 @@ local workspace + SQLite + JSONL provenance.
 
 - `apps/desktop/` — Tauri + React desktop shell (`src/` frontend, `src-tauri/` Rust).
 - `packages/` — `ui`, `shared`, `sdk` (the `OpenCodeClient` wrapper).
-- `runtime/` — `manager`, `opencode-profile`, `mcp`, `skills`.
+- `runtime/` — `manager`, `opencode-profile`, `mcp`, `skills`, the OpenCode
+  guard plugins and custom tools, and `computer/` (the computer-use host layer).
+- `native/` — the per-platform computer-use providers (macOS Swift helper app,
+  Linux AT-SPI script, Windows UI Automation script), ported from Orca (MIT).
+  Staged into the bundle by `scripts/dev/build-computer-use.mjs`.
 - `docs/` — product and technical specs.
 - `examples/bci-trends/` — the built-in demo project.
 - `scripts/` — release and dev scripts.
@@ -41,6 +46,11 @@ local workspace + SQLite + JSONL provenance.
 - Keep the frontend, desktop shell, and agent runtime decoupled.
 - Skills, MCP servers, and model providers must stay pluggable.
 - Keep the artifact schema and workflow templates stable and versioned.
+- Every feature must work on Windows, macOS, and Linux, AND in the gateway web
+  client — including phone-width viewports (the web client is used from
+  phones). If a feature fundamentally cannot work over the web (local kernels,
+  native dialogs, host filesystem access), hide it in web mode (`isGatewayWeb`)
+  instead of shipping a control that fails.
 
 ## Safety defaults (non-negotiable for the desktop)
 
@@ -59,4 +69,8 @@ local workspace + SQLite + JSONL provenance.
   blockers only.
 - Avoid adding new Markdown docs unless requested — too many docs become debt.
 - Prefer minimal, verifiable changes; every step should produce a checkable result.
+- Before pushing to master, run the checks for what you touched: `pnpm typecheck && pnpm lint && pnpm test`
+  for the app, `cargo test -p osd-core` for the crates. CI on master runs only nightly.
 - Do not write inferences as verified facts; tie conclusions to code or data.
+- New session workspaces are local git repos: the app initializes them and makes
+  best-effort local commits after workspace file changes. Never set a remote or push.

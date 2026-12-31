@@ -1,0 +1,285 @@
+// The accounts Claude Code and Codex can run as (`src-tauri/agent_accounts.rs`).
+//
+// A conversation runs as one account, chosen when it is created and kept: the
+// account is part of the conversation's agent id, `cli-claude-code~acct-3f2a`.
+// Everything keyed by agent id (the running process, the options it reported,
+// the session record) is then per account without a second key, and a session
+// record made on an account resumes on it. No suffix is the agent's own
+// default login.
+import { create } from "zustand";
+import { isTauri } from "./tauri";
+
+export type AccountKind = "claude" | "codex";
+
+export interface AgentIdentity {
+  email?: string;
+  orgId?: string;
+  orgName?: string;
+  plan?: string;
+}
+
+export interface AgentAccount extends AgentIdentity {
+  id: string;
+  kind: AccountKind;
+  addedAtMs: number;
+}
+
+export interface AccountsView {
+  /** Who the agent's own folder is signed in as; null when no one is. */
+  default: AgentIdentity | null;
+  accounts: AgentAccount[];
+}
+
+const SEP = "~";
+
+/** Which catalog agents have accounts. */
+const KIND_OF: Record<string, AccountKind> = {
+  "cli-claude-code": "claude",
+  "cli-codex": "codex",
+};
+
+export function accountKindOf(baseAgentId: string): AccountKind | null {
+  return KIND_OF[baseAgentId] ?? null;
+}
+
+/** `cli-claude-code~acct-1` → base `cli-claude-code`, account `acct-1`. */
+export function splitAgentId(agentId: string): { base: string; account: string | null } {
+  const at = agentId.indexOf(SEP);
+  return at < 0 ? { base: agentId, account: null } : { base: agentId.slice(0, at), account: agentId.slice(at + 1) };
+}
+
+export function withAccount(baseAgentId: string, account: string | null): string {
+  return account ? `${baseAgentId}${SEP}${account}` : baseAgentId;
+}
+
+/** What the account is called: its email, or what the agent offers instead. */
+export function accountLabel(identity: AgentIdentity | null | undefined, fallback: string): string {
+  return identity?.email ?? identity?.orgName ?? fallback;
+}
+
+async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(command, args);
+}
+
+const DEFAULT_ACCOUNT_KEY = "ai4s.acp.defaultAccount.v1";
+
+function readDefaults(): Record<string, string> {
+  try {
+    const raw: unknown = JSON.parse(window.localStorage.getItem(DEFAULT_ACCOUNT_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === "string"));
+  } catch {
+    return {};
+  }
+}
+
+function writeDefaults(defaults: Record<string, string>) {
+  try {
+    window.localStorage.setItem(DEFAULT_ACCOUNT_KEY, JSON.stringify(defaults));
+  } catch {
+    /* remembered for this run only */
+  }
+}
+
+interface AccountsStore {
+  byKind: Partial<Record<AccountKind, AccountsView>>;
+  /** The account a new conversation on each agent runs as, by catalog agent
+   *  id; absent is the agent's own login. Chosen in Settings → Agents. */
+  defaults: Record<string, string>;
+  load: (kind: AccountKind) => Promise<void>;
+  remove: (kind: AccountKind, id: string) => Promise<void>;
+  /** Resolves to the folder the agent typed in a terminal now runs in (null:
+   *  its own sign-in); undefined for an agent without accounts. */
+  setDefault: (baseAgentId: string, account: string | null) => Promise<string | null | undefined>;
+  /** The folder each agent in a terminal runs as now (null: its own sign-in),
+   *  once the app has handed the choice to the terminals. */
+  terminalHomes: Partial<Record<AccountKind, string | null>>;
+  /** What a Claude Code switch does to the sessions running in terminals. */
+  claudeRunningSessions: ClaudeRunningSessions;
+  setClaudeRunningSessions: (value: ClaudeRunningSessions) => void;
+}
+
+/** After a Claude Code switch, the sessions running in terminals on the
+ *  account left (Orca's `claudeAccountSwitchRunningSessions`): idle ones
+ *  restarted on the new account and busy ones left with an offer to restart
+ *  (`ask`, the default), all restarted (`restart`), or none (`keep`). */
+export type ClaudeRunningSessions = "ask" | "restart" | "keep";
+const CLAUDE_RUNNING_KEY = "ai4s.accounts.claudeRunningSessions.v1";
+
+function readClaudeRunningSessions(): ClaudeRunningSessions {
+  try {
+    const v = window.localStorage.getItem(CLAUDE_RUNNING_KEY);
+    return v === "restart" || v === "keep" ? v : "ask";
+  } catch {
+    return "ask";
+  }
+}
+
+export const useAccountsStore = create<AccountsStore>((set, get) => ({
+  byKind: {},
+  defaults: typeof window === "undefined" ? {} : readDefaults(),
+  terminalHomes: {},
+  claudeRunningSessions: typeof window === "undefined" ? "ask" : readClaudeRunningSessions(),
+  setClaudeRunningSessions: (value) => {
+    try {
+      window.localStorage.setItem(CLAUDE_RUNNING_KEY, value);
+    } catch {
+      /* kept for this run */
+    }
+    set({ claudeRunningSessions: value });
+  },
+  load: async (kind) => {
+    if (!isTauri) return;
+    const view = await call<AccountsView>("agent_accounts", { kind });
+    set({ byKind: { ...get().byKind, [kind]: view } });
+  },
+  remove: async (kind, id) => {
+    await call("agent_account_remove", { kind, id });
+    // A removed account cannot stay the default.
+    for (const [base, account] of Object.entries(get().defaults)) {
+      if (account === id && accountKindOf(base) === kind) await get().setDefault(base, null);
+    }
+    await get().load(kind);
+  },
+  setDefault: async (baseAgentId, account) => {
+    const defaults = { ...get().defaults };
+    if (account) defaults[baseAgentId] = account;
+    else delete defaults[baseAgentId];
+    writeDefaults(defaults);
+    set({ defaults });
+    const home = await selectTerminalAccount(baseAgentId, account);
+    const kind = accountKindOf(baseAgentId);
+    if (kind && home !== undefined) set({ terminalHomes: { ...get().terminalHomes, [kind]: home } });
+    return home;
+  },
+}));
+
+/** The agent in a terminal runs as the chosen account too, as in Orca: a new
+ *  shell starts as it, and the shell's `claude` reads the choice at each start
+ *  (terminal_env.rs). Conversations started here keep the account they
+ *  started on. */
+async function selectTerminalAccount(baseAgentId: string, account: string | null): Promise<string | null | undefined> {
+  const kind = accountKindOf(baseAgentId);
+  if (!isTauri || !kind) return undefined;
+  return call<string | null>("agent_account_select", { kind, id: account });
+}
+
+/** Hand the terminals the choice kept from the last run, once at start: the
+ *  app that kept it may not have had terminals follow it yet. A choice whose
+ *  account is gone falls back to the agent's own sign-in. */
+export async function syncTerminalAccounts(): Promise<void> {
+  const { defaults, setDefault } = useAccountsStore.getState();
+  for (const base of Object.keys(KIND_OF)) {
+    const account = defaults[base] ?? null;
+    // Who each account is, for naming the chosen one wherever it shows.
+    void useAccountsStore.getState().load(KIND_OF[base]).catch(() => {});
+    const kind = KIND_OF[base];
+    await selectTerminalAccount(base, account).then(
+      (home) => {
+        if (home !== undefined)
+          useAccountsStore.setState((s) => ({ terminalHomes: { ...s.terminalHomes, [kind]: home } }));
+      },
+      () => (account ? setDefault(base, null) : undefined),
+    );
+  }
+}
+
+/** The agent id a new conversation on `baseAgentId` starts with: its default
+ *  account attached. */
+export function withDefaultAccount(baseAgentId: string): string {
+  return withAccount(baseAgentId, useAccountsStore.getState().defaults[baseAgentId] ?? null);
+}
+
+/** One sign-in in progress: what the command printed, and how it ended. */
+export interface LoginHandlers {
+  onLine: (line: string) => void;
+  onDone: (result: LoginResult) => void;
+}
+
+/** How a sign-in ended. `error` is a code the UI words (`settings:accounts.error.*`);
+ *  `detail` is what the agent itself last said, or the email of a duplicate. */
+export interface LoginResult {
+  account?: AgentAccount;
+  error?: "duplicate-default" | "duplicate" | "not-signed-in" | "failed";
+  detail?: string;
+}
+
+/** Start `claude auth login` / `codex login` in a new account's folder. */
+export async function startLogin(
+  kind: AccountKind,
+  handlers: LoginHandlers,
+): Promise<{ loginId: string; input: (text: string) => Promise<void>; cancel: () => Promise<void> }> {
+  const { listen } = await import("@tauri-apps/api/event");
+  let loginId: string | null = null;
+  // Events can arrive before the id comes back; hold them until it does.
+  const early: Array<() => void> = [];
+  const route = (id: string, run: () => void) => {
+    if (loginId === null) early.push(() => id === loginId && run());
+    else if (id === loginId) run();
+  };
+  const unlistenLine = await listen<{ loginId: string; line: string }>("agent-login:line", ({ payload }) =>
+    route(payload.loginId, () => handlers.onLine(payload.line)),
+  );
+  const unlistenDone = await listen<LoginResult & { loginId: string }>("agent-login:done", ({ payload }) =>
+    route(payload.loginId, () => {
+      unlistenLine();
+      unlistenDone();
+      handlers.onDone({ account: payload.account, error: payload.error, detail: payload.detail });
+    }),
+  );
+  try {
+    loginId = await call<string>("agent_account_login", { kind });
+  } catch (err) {
+    unlistenLine();
+    unlistenDone();
+    throw err;
+  }
+  early.splice(0).forEach((run) => run());
+  const id = loginId;
+  return {
+    loginId: id,
+    input: (text) => call("agent_account_login_input", { loginId: id, text }),
+    cancel: async () => {
+      unlistenLine();
+      unlistenDone();
+      await call("agent_account_login_cancel", { loginId: id });
+    },
+  };
+}
+
+/** The first web link in a line the sign-in printed. */
+export function linkIn(line: string): string | null {
+  return line.match(/https:\/\/\S+/)?.[0] ?? null;
+}
+
+/** The folder an account runs in, for a terminal that resumes its session. */
+export function accountHome(kind: AccountKind, id: string): Promise<string> {
+  return call<string>("agent_account_home", { kind, id });
+}
+
+/** Variables that pick a login on their own; an account's terminal clears them
+ *  (the Rust side does the same for a conversation, `AgentKind::auth_vars`). */
+const AUTH_VARS: Record<AccountKind, string[]> = {
+  claude: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+};
+const HOME_VAR: Record<AccountKind, string> = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
+
+/**
+ * A command typed into a terminal that runs `command` as the account whose
+ * folder is `home`. Typed rather than set on the shell, so the user sees which
+ * account it is; POSIX `env` on macOS and Linux, cmd.exe's `set` on Windows
+ * (the terminal's shell there is COMSPEC). Null for a folder path the shell
+ * could not take quoted.
+ */
+export function asAccountCommand(kind: AccountKind, home: string, command: string, windows: boolean): string | null {
+  if (windows) {
+    if (home.includes('"')) return null;
+    const clear = AUTH_VARS[kind].map((v) => `set "${v}="`).join(" && ");
+    return `${clear} && set "${HOME_VAR[kind]}=${home}" && ${command}`;
+  }
+  if (home.includes("'")) return null;
+  const clear = AUTH_VARS[kind].map((v) => `-u ${v}`).join(" ");
+  return `env ${clear} ${HOME_VAR[kind]}='${home}' ${command}`;
+}

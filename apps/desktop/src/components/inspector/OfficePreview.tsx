@@ -1,6 +1,6 @@
 // Inline previews for Office formats, rendered locally (no conversion service):
-// docx via docx-preview (HTML), xlsx via SheetJS sheet_to_html (merged cells
-// kept), pptx via pptx-preview (inline-styled slide list). Each renderer is
+// docx via docx-preview (HTML), xlsx via ExcelJS into our own table (merged
+// cells kept), pptx via pptx-preview (inline-styled slide list). Each renderer is
 // dynamic-imported so the heavy libraries stay out of the main bundle.
 //
 // Everything renders inside a Shadow DOM: document content expects plain
@@ -10,7 +10,9 @@
 // stylesheets; the base style below resets what still inherits.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/cn";
+import { holdLinks } from "@/lib/docx";
 import { useScrollMemory } from "@/lib/scrollMemory";
 import type { SheetHtml } from "@/lib/xlsx";
 
@@ -53,11 +55,12 @@ function useShadowPage(extraCss = "") {
 }
 
 function RenderState({ error, loading }: { error: string | null; loading: boolean }) {
+  const { t } = useTranslation(["inspector", "common"]);
   if (error) return <div className="p-4 text-sm text-muted">{error}</div>;
   if (loading)
     return (
       <div className="flex items-center gap-2 p-4 text-sm text-muted">
-        <Loader2 size={15} className="animate-spin" /> Rendering…
+        <Loader2 size={15} className="animate-spin" /> {t("office.rendering")}
       </div>
     );
   return null;
@@ -65,8 +68,12 @@ function RenderState({ error, loading }: { error: string | null; loading: boolea
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** Links keep their hand cursor after holdLinks takes the href off. */
+const DOCX_CSS = "a[data-href] { cursor: pointer; }";
+
 export function DocxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: string }) {
-  const { hostRef, page } = useShadowPage();
+  const { t } = useTranslation(["inspector", "common"]);
+  const { hostRef, page } = useShadowPage(DOCX_CSS);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +84,7 @@ export function DocxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
     if (!page) return;
     let cancelled = false;
     let observer: ResizeObserver | undefined;
+    let releaseLinks: (() => void) | undefined;
 
     // A docx page has a fixed physical width (e.g. Letter = 816px); a portrait
     // or landscape page is usually wider than the inspector pane, so it would
@@ -100,13 +108,14 @@ export function DocxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
         // chrome (white sheet on gray) applies untouched by app CSS.
         await renderAsync(bytes, page, page, { inWrapper: true });
         if (cancelled) return;
+        releaseLinks = holdLinks(page);
         fit();
         if (wrapRef.current) {
           observer = new ResizeObserver(fit);
           observer.observe(wrapRef.current);
         }
       } catch (e) {
-        if (!cancelled) setError(`Could not render this document: ${message(e)}`);
+        if (!cancelled) setError(t("office.docxRenderError", { message: message(e) }));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -114,14 +123,18 @@ export function DocxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
     return () => {
       cancelled = true;
       observer?.disconnect();
+      releaseLinks?.();
       page.replaceChildren();
     };
+    // `t` intentionally excluded: this effect renders the document, not a UI
+    // label; it shouldn't re-render the whole doc just because the locale changed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bytes, page]);
 
   return (
     <div ref={wrapRef} onScroll={onScroll} className="h-full overflow-auto">
       <RenderState error={error} loading={loading} />
-      <div ref={hostRef} />
+      <div ref={hostRef} className="select-text" />
     </div>
   );
 }
@@ -140,6 +153,7 @@ const SHEET_CSS = `
 `;
 
 export function XlsxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: string }) {
+  const { t } = useTranslation(["inspector", "common"]);
   const { hostRef, page } = useShadowPage(SHEET_CSS);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [sheets, setSheets] = useState<SheetHtml[] | null>(null);
@@ -157,24 +171,26 @@ export function XlsxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
         setSheets(parsed);
         setActive(0);
       } catch (e) {
-        if (!cancelled) setError(`Could not read this workbook: ${message(e)}`);
+        if (!cancelled) setError(t("office.xlsxReadError", { message: message(e) }));
       }
     })();
     return () => {
       cancelled = true;
     };
+    // `t` intentionally excluded, same reasoning as DocxView above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bytes]);
 
   const sheet = sheets?.[Math.min(active, sheets.length - 1)];
   // Layout effect (in this hook order): the sheet HTML must be in the DOM
   // before the scroll restore below runs, or the offset would clamp to 0.
   useLayoutEffect(() => {
-    if (page && sheet) page.innerHTML = sheet.html; // cell text is escaped by SheetJS
+    if (page && sheet) page.innerHTML = sheet.html; // escaped in workbookSheets
   }, [page, sheet]);
   const onScroll = useScrollMemory(wrapRef, scrollKey, !!(page && sheet));
 
   if (error || !sheets) return <RenderState error={error} loading={!sheets} />;
-  if (sheets.length === 0) return <div className="p-4 text-sm text-muted">This workbook has no sheets.</div>;
+  if (sheets.length === 0) return <div className="p-4 text-sm text-muted">{t("office.noSheets")}</div>;
   return (
     <div className="flex h-full flex-col">
       {sheets.length > 1 && (
@@ -194,10 +210,10 @@ export function XlsxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
         </div>
       )}
       <div ref={wrapRef} onScroll={onScroll} className="min-h-0 flex-1 overflow-auto">
-        <div ref={hostRef} />
+        <div ref={hostRef} className="select-text" />
       </div>
       <div className="border-t border-border px-4 py-1.5 text-xs text-muted">
-        {sheet?.truncated ? "Truncated preview · " : ""}Embedded charts are not rendered.
+        {sheet?.truncated ? t("office.truncatedPrefix") : ""}{t("office.embeddedChartsNote")}
       </div>
     </div>
   );
@@ -212,6 +228,7 @@ const SLIDES_CSS = `
 `;
 
 export function PptxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: string }) {
+  const { t } = useTranslation(["inspector", "common"]);
   const { hostRef, page } = useShadowPage(SLIDES_CSS);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(true);
@@ -225,14 +242,21 @@ export function PptxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
     let previewer: { destroy(): void } | undefined;
     (async () => {
       try {
-        const { init } = await import("pptx-preview");
+        const [{ init }, { normalizePptxForPreview }] = await Promise.all([
+          import("pptx-preview"),
+          import("@/lib/pptx"),
+        ]);
+        if (cancelled) return;
+        // Decks styled via paragraph-level defRPr render unstyled (tiny black
+        // text) in pptx-preview — rewrite them into explicit per-run form first.
+        const normalized = await normalizePptxForPreview(bytes);
         if (cancelled) return;
         // Fit slides to the pane, with a floor so a collapsed pane stays legible.
         const width = Math.max((wrapRef.current?.clientWidth ?? 0) - 32, 480);
         previewer = init(page, { width, mode: "list" });
-        await (previewer as ReturnType<typeof init>).preview(bytes);
+        await (previewer as ReturnType<typeof init>).preview(normalized);
       } catch (e) {
-        if (!cancelled) setError(`Could not render this presentation: ${message(e)}`);
+        if (!cancelled) setError(t("office.pptxRenderError", { message: message(e) }));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -242,12 +266,14 @@ export function PptxView({ bytes, scrollKey }: { bytes: ArrayBuffer; scrollKey: 
       previewer?.destroy();
       page.replaceChildren();
     };
+    // `t` intentionally excluded, same reasoning as DocxView above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bytes, page]);
 
   return (
     <div ref={wrapRef} onScroll={onScroll} className="h-full overflow-auto">
       <RenderState error={error} loading={loading} />
-      <div ref={hostRef} />
+      <div ref={hostRef} className="select-text" />
     </div>
   );
 }

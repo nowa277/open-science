@@ -42,10 +42,13 @@ Required support:
 | macOS Apple Silicon | `.dmg` / `.app` | P0 |
 | macOS Intel | `.dmg` / `.app` | P1 |
 | Windows x64 | `.exe` NSIS installer | P0 |
-| Windows x64 | `.msi` installer | P1 |
+| Windows x64 | `.msi` installer (IT-managed deployment) | P1 |
 
-Tauri officially supports macOS and Windows and can package `dmg`, `app`, `nsis`,
-and `msi` targets; Windows can ship as `.msi` or an NSIS `setup.exe`.
+Tauri can package `dmg`, `app`, `nsis`, and `msi` targets. Windows ships both:
+NSIS is the default download and the only target supporting per-user install,
+while the MSI serves Group Policy / Intune deployment and has taken 6-10% of
+Windows downloads every release. They are labelled by audience rather than
+offered as equals — installing one over the other registers the app twice.
 
 ### 2.2 Differentiation
 
@@ -337,15 +340,118 @@ Outputs: `plan.md`, `data/corpus.csv`, `scripts/analyze.py`, `figures/year_trend
 
 ## 9. Roadmap
 
-- **v0.1 Desktop MVP** — macOS / Windows installers, local workspace, bundled OpenCode runtime,
-  model config, agent chat, plan approval, literature search, Python analysis, artifact
-  panel, `provenance.jsonl`, basic reviewer, BCI demo.
-- **v0.2 Research Workflows** — K-Dense skills installer, PDF parsing, citation checker,
-  Markdown report export, workflow template library, fuller review panel.
-- **v0.3 Notebook Runtime** — Jupyter Kernel Gateway, persistent Python kernel, notebook
-  preview, R support, Quarto / PDF / DOCX export.
-- **v0.4 Advanced Science** — BioMCP; PubMed / GEO / ChEMBL / UniProt connectors;
-  RDKit / py3Dmol; single-cell and molecular-screening templates; HPC / SSH / Modal runner.
+Tracked as GitHub milestones; issue numbers are the source of truth for scope
+discussion. Shipped versions are kept here as the delivery record.
+
+### Shipped
+
+- **v0.1.x Desktop MVP → hardening** — macOS / Windows / Linux installers, local
+  workspace, bundled OpenCode runtime, model config, agent chat, plan approval,
+  Python analysis, artifact panel, `provenance.jsonl`, notebooks (Python + R),
+  science MCP connectors, remote compute (SSH / Slurm / Modal), projects,
+  searchable model browser, network proxy + mirrors, 7 UI languages.
+- **v0.2.0 UI & reliability** — three themes (light / warm / dark) with per-theme
+  accents, translucent macOS sidebar, Codex-style settings (section routes +
+  sidebar navigation), in-app zoom, provider retry/error surfacing, OAuth
+  recovery via the credential store, git-snapshot bloat guards, first Zenodo DOI.
+- **v0.2.1 – v0.2.2 Patches** — traffic-light re-pin on the transparent/vibrancy
+  window, session history loading after a hard reload of `/live/:id`,
+  theme-aware code highlighting (dark-mode readability).
+- **v0.2.3 Reach & interop, delivered early** — the **authenticated API gateway**
+  and its first three clients: a CLI, a LAN web browser, and a phone, all
+  running the *real* desktop UI over HTTP+SSE. Loopback by default, LAN an
+  explicit opt-in, token embedded in a copyable link, provider keys never
+  leaving the machine (#3). Plus browser control (drive the user's own Chrome).
+  This is the deliverable v0.4.0 below was written around — it shipped here
+  instead, which is why that entry is now only about what it did *not* cover.
+- **v0.2.4 Model limits & streaming** — custom-endpoint models carry a context
+  limit (auto-detected, else 128k) so the agent compacts before overflowing and
+  local models stop looping in long chats (#49); streaming Markdown/math parse
+  throttled so long turns stay responsive (#50).
+- **v0.2.5 Composer control** — model + reasoning-effort switcher in the
+  composer, built from each model's own variants (#48, #40); bracket-delimited
+  `\(…\)` / `\[…\]` math renders (#51).
+- **v0.3.0 Research UX + split panes** — the "scientist's daily loop": LaTeX /
+  math rendering and image upload → multimodal prompts (#22), system-level
+  notifications when the agent is blocked on a permission or question (#21),
+  and N-ary split-pane tiling — drag-to-dock, screens/groups, per-pane model,
+  deferred session creation with per-pane drafts.
+- **v0.3.1 Signed distribution** — first Developer ID signed, notarized and
+  stapled macOS builds (v0.3.0 and earlier shipped unsigned), plus
+  local-first project workflow and long-session fixes.
+- **v0.3.2 Field fixes** — the Skills page no longer reports the app's own
+  bundled `uv` and managed Jupyter as "not found" (#68); a session started in a
+  project is created there, each draft carrying its own destination (#69).
+- **v0.3.3 Runtime, clusters & review** — bundled OpenCode 1.17.13 → 1.18.12 so
+  the model catalog and reasoning efforts are current (#74); interactive SSH
+  sign-in, making clusters that demand a password or one-time code per
+  connection usable (#73); a bundled read-only `reviewer` agent with opt-in
+  auto-review (#72); per-agent reasoning effort (#71); Windows projects match
+  their sessions across path spellings (#76); zoom no longer restructures the
+  desktop into phone layout (#63).
+- **v0.4.0 ACP, both directions** — the app now speaks the Agent Client Protocol
+  as a client *and* as an agent (#14, design in `docs/rfc/multi-agent-acp.md`),
+  both on the one runtime-agnostic `AgentRuntime` seam rather than a surface per
+  feature. Northbound, `AcpRuntime` drives any ACP agent (Codex, Gemini CLI,
+  Claude Code, …) through the ordinary UI, Rust-supervised, with listing,
+  history replay, the agent's own model / reasoning selectors, this app's MCP
+  connectors and survival across an agent restart — all capability-gated on what
+  each agent advertises. Southbound, external editors (Zed, JetBrains, Neovim,
+  …) spawn `acp-server.mjs` from inside the bundle and drive Open Science in
+  ACP's dialect, reusing the shipped gateway and its token. Alongside it: a
+  subagent opens into its own transcript (#105); a configured per-agent model
+  actually runs the turn (#96); `resolve_artifact` moved off the UI thread,
+  which was the real cause of the split-pane freeze (#92); image attachments ride
+  as multimodal parts (#97); the notebook gained Jupyter's edit/command split and
+  stable cell identity (#98, #100); the agent's questions can always be answered
+  in the user's own words (#109); plus traffic-light alignment, non-Latin
+  provider names (#90, #94) and per-screen composer isolation (#95).
+
+### Planned
+
+- **v0.3.x Remaining research UX** — the one item from the v0.3.0 milestone still
+  open: plan-first workflow (surface OpenCode's plan mode as an explicit "plan,
+  review, then execute" loop) and adaptive approvals — documenting and refining
+  the risk tiers between "approve dangerous only" and "full access" (#20).
+- **v0.4.x The rest of the reach surfaces** — the gateway itself, the LAN web UI
+  and the CLI shipped in v0.2.3 and ACP shipped in v0.4.0, so what is left of
+  this axis is the interop that runs on someone else's host, plus the two ACP
+  halves that are not finished. All of them still ride the one runtime-agnostic
+  `AgentRuntime` seam (#24, base class #36) rather than adding a
+  surface-specific entity:
+  - **ACP, client direction** — still open: the agent's own sign-in
+    (`authenticate` / `auth.logout` — Codex's ChatGPT login, not our provider
+    keys), and `providers`, which is still a draft RFD rather than stable v1;
+  - **ACP, server direction** — still open: image prompts, and the editor's own
+    `fs` / `terminal` client capabilities;
+  - messaging-platform integrations (Slack / Discord / Telegram / Feishu) — each
+    a thin bot client that relays `sendPrompt` → streamed events (#20);
+  - cloud tunnel — reach the same gateway + token over a public URL
+    (cloudflared / frp / ngrok), no new API.
+- **v0.5.0 Pluggable & remote runtimes (southbound)** — the same `AgentRuntime`
+  seam consumed in the *other* direction: swap or relocate the execution
+  backend behind a pluggable transport (in-process / HTTP / stdio-JSON-RPC /
+  SSH). This axis shares the seam and base class (#36) with v0.4.x — a remote
+  runtime is literally the shipped gateway consumed by a `RemoteRuntime` client,
+  the two halves of one pipe.
+  - remote agent runtime — run the runtime on another machine, drive it from the
+    desktop over the gateway;
+  - remote Jupyter + remote-first execution — connect to an existing remote
+    Jupyter server and default suitable work (shell, cells, training) to a
+    chosen remote target, building on the shipped SSH / Slurm compute (#35).
+
+Ordering rationale: the v0.2.x–v0.3.x line made the core desktop loop better for
+the existing research audience (small-to-medium, high frequency-of-use); the
+v0.4.x–v0.5.0 line opens new surfaces (large, security-sensitive) by hardening
+the one `AgentRuntime` seam rather than adding entities per feature — the API
+gateway, LAN UI, and messaging bridges must not weaken the local-first /
+keychain-only-secrets guarantees, and remote execution must never silently fall
+back to local (#35).
+
+Version numbers are not reserved in advance. The gateway was planned for v0.4.0
+and shipped in v0.2.3 because it was ready; this section is the delivery record
+kept in step with what actually went out, and a milestone number only means
+"this issue is next", never "wait for that number".
 
 ## 10. Non-functional requirements
 

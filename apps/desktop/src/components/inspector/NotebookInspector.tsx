@@ -1,32 +1,41 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDown, CornerDownLeft, NotebookPen, X } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import type { NotebookCell, NotebookInspector as NotebookInspectorT } from "@ai4s/shared";
 import { CodeViewer } from "@/components/code-viewer/CodeViewer";
+import { PANE_HEADER, PaneTitlebarInset, PANE_ICON_BUTTON } from "./RightPane";
 import { formatExecResult, kernelExecute } from "@/lib/kernel";
 import { useScrollMemory } from "@/lib/scrollMemory";
+import { useWheelChain } from "@/lib/wheelChain";
 
 export function NotebookInspector({
   data,
   onClose,
   onEvaluate,
+  controls,
 }: {
   data: NotebookInspectorT;
   onClose: () => void;
   /** Forward the expression to the agent's live kernel (live session only). */
   onEvaluate?: (expr: string) => void;
+  /** Pane-level header buttons (e.g. maximize), rendered before Close. */
+  controls?: React.ReactNode;
 }) {
+  const { t } = useTranslation(["inspector", "common"]);
   const [cells, setCells] = useState<NotebookCell[]>(data.cells);
   const [expr, setExpr] = useState("");
   const [busy, setBusy] = useState(false);
   // Viewing position, restored when this notebook is reopened.
   const scrollRef = useRef<HTMLDivElement>(null);
   const onScroll = useScrollMemory(scrollRef, `nb:${data.name}`);
+  // Code cells scroll sideways — hand their vertical gestures back to the pane.
+  useWheelChain(scrollRef);
 
   const evaluate = async () => {
     const code = expr.trim();
     if (!code || busy) return;
     const nextIndex = (cells[cells.length - 1]?.index ?? 0) + 1;
-    setCells((c) => [...c, { index: nextIndex, language: "python", code, output: "running…" }]);
+    setCells((c) => [...c, { index: nextIndex, language: "python", code, output: t("notebook.running") }]);
     setExpr("");
 
     const setOutput = (output: string) =>
@@ -39,12 +48,12 @@ export function NotebookInspector({
       if (res) setOutput(formatExecResult(res));
       else if (onEvaluate) {
         onEvaluate(code);
-        setOutput("→ sent to the agent's kernel");
+        setOutput(t("notebook.sentToKernel"));
       } else {
-        setOutput("(local kernel available only in the desktop app)");
+        setOutput(t("notebook.localOnly"));
       }
     } catch (e) {
-      setOutput(`kernel error: ${e instanceof Error ? e.message : String(e)}`);
+      setOutput(t("notebook.kernelError", { message: e instanceof Error ? e.message : String(e) }));
     } finally {
       setBusy(false);
     }
@@ -59,12 +68,14 @@ export function NotebookInspector({
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex items-center gap-2 border-b border-border px-4 py-3">
-        <NotebookPen size={15} className="text-muted" />
-        <span className="text-sm font-medium text-text">Notebook</span>
+      <header className={PANE_HEADER}>
+        <PaneTitlebarInset />
+        <NotebookPen size={13} strokeWidth={1.5} className="text-muted" />
+        <span className="text-sm font-medium text-text">{t("notebook.title")}</span>
         <div className="flex-1" />
-        <button className="text-muted hover:text-text" aria-label="Close inspector" onClick={onClose}>
-          <X size={16} />
+        {controls}
+        <button className={PANE_ICON_BUTTON} aria-label={t("shell.closeInspector")} onClick={onClose}>
+          <X size={13} strokeWidth={1.5} />
         </button>
       </header>
 
@@ -72,11 +83,11 @@ export function NotebookInspector({
         <span className="rounded-input bg-surface-2 px-2 py-1 text-sm font-medium text-text">
           {data.name}
         </span>
-        <span className="text-sm text-muted">Shared with the agent</span>
+        <span className="text-sm text-muted">{t("notebook.sharedWithAgent")}</span>
         <div className="flex-1" />
         {data.live && (
           <span className="flex items-center gap-1 text-sm text-ok">
-            <span className="h-1.5 w-1.5 rounded-full bg-ok" /> Live
+            <span className="h-1.5 w-1.5 rounded-full bg-ok" /> {t("notebook.live")}
             <ChevronDown size={14} />
           </span>
         )}
@@ -92,8 +103,8 @@ export function NotebookInspector({
             <CodeViewer code={cell.code} language={cell.language} startLine={1} />
             {cell.output && (
               <div className="mt-2">
-                <div className="mb-1 text-xs text-muted">&gt; output</div>
-                <pre className="whitespace-pre-wrap rounded-input border border-border bg-surface-2 p-3 font-mono text-[12.5px] text-text">
+                <div className="mb-1 text-xs text-muted">{t("notebook.outputLabel")}</div>
+                <pre className="whitespace-pre-wrap rounded-input bg-surface-2 p-3 font-mono text-[12.5px] text-text">
                   {cell.output}
                 </pre>
               </div>
@@ -111,13 +122,13 @@ export function NotebookInspector({
             value={expr}
             onChange={(e) => setExpr(e.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="Type an expression and press Enter"
+            placeholder={t("notebook.exprPlaceholder")}
             className="flex-1 bg-transparent font-mono text-[13px] text-text outline-none placeholder:text-muted"
-            aria-label="Notebook expression"
+            aria-label={t("notebook.exprAria")}
           />
           <button
             className="text-muted hover:text-text disabled:opacity-30"
-            aria-label="Run expression"
+            aria-label={t("notebook.runAria")}
             onClick={() => void evaluate()}
             disabled={!expr.trim() || busy}
           >

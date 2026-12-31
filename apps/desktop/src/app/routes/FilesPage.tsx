@@ -1,39 +1,114 @@
 import { useCallback, useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   ChevronRight,
   Dna,
   FileText,
+  Film,
   FlaskConical,
   Folder,
+  FolderSymlink,
   Image as ImageIcon,
+  Highlighter,
   Loader2,
   NotebookPen,
   Sheet,
   X,
 } from "lucide-react";
-import { extOf, extToKind, previewKind, type PreviewKind } from "@/lib/artifacts";
+import { extOf, extToKind, previewKindForName, type PreviewKind } from "@/lib/artifacts";
 import { listDir, type DirEntry } from "@/lib/artifactFile";
-import { isTauri, workspaceBase } from "@/lib/tauri";
+import { isTauri, unlinkProjectFolder, workspaceBase } from "@/lib/tauri";
+import { isGatewayWeb } from "@/lib/webMode";
+import { useIsMobile } from "@/lib/useIsMobile";
 import { useRuntimeStore } from "@/lib/runtime";
+import { useLayoutStore } from "@/lib/layout";
+import { isWithin, pathKey, samePath } from "@/lib/workspacePath";
+import { toast } from "@/lib/toast";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { useNavigate } from "react-router-dom";
 import { baseName } from "@/components/thread/WorkspaceChip";
 import { NotebookEditor } from "@/components/notebook/NotebookEditor";
 import { FilePreviewInspector } from "@/components/inspector/FilePreviewInspector";
+import { FileContextMenu } from "@/components/files/FileContextMenu";
+import { PaneTitlebarInset, PANE_HEADER, PANE_ICON_BUTTON } from "@/components/inspector/RightPane";
 import { cn } from "@/lib/cn";
+import { useOverlayTitlebar } from "@/lib/store";
+import { GLOBAL_FILES_LOCATION, rememberDirectory, rememberedDirectory } from "@/lib/filesLocation";
 
 const EXT_LANG: Record<string, string> = {
   py: "python", r: "r", jl: "julia", sh: "bash", tex: "latex", md: "markdown",
 };
 
+
 function iconFor(entry: DirEntry) {
+  if (entry.link) return <FolderSymlink size={15} className="text-accent" />;
   if (entry.isDir) return <Folder size={15} className="text-accent" />;
-  const kind = previewKind(extOf(entry.name));
+  const kind = previewKindForName(entry.name);
   const cls = "text-muted";
   if (entry.name.endsWith(".ipynb")) return <NotebookPen size={15} className={cls} />;
-  if (kind === "image") return <ImageIcon size={15} className={cls} />;
+  if (kind === "image" || kind === "fits" || kind === "anomaly" || kind === "phase") return <ImageIcon size={15} className={cls} />;
+  if (kind === "video") return <Film size={15} className={cls} />;
   if (kind === "table") return <Sheet size={15} className={cls} />;
-  if (kind === "molecule") return <FlaskConical size={15} className={cls} />;
+  if (kind === "molecule" || kind === "dos" || kind === "bands") return <FlaskConical size={15} className={cls} />;
   if (kind === "genome") return <Dna size={15} className={cls} />;
+  if (kind === "qcode") return <Highlighter size={15} className={cls} />;
   return <FileText size={15} className={cls} />;
+}
+
+/**
+ * Unlinking a project's linked folder from its row: the link the move put in
+ * the project folder (see `LinkedFolder`). Asks first; only the link and its
+ * index entry go — the folder it points at is never touched. A link the app did
+ * not make has no owner and offers nothing.
+ */
+function useUnlinkFolder(onDone: () => void) {
+  const { t } = useTranslation("pages");
+  const projects = useRuntimeStore((s) => s.projects);
+  const refreshProjects = useRuntimeStore((s) => s.refreshProjects);
+  const [pending, setPending] = useState<{ projectId: string; path: string } | null>(null);
+  const ownerOf = (entry: DirEntry) => {
+    if (!entry.link || !isTauri) return null;
+    for (const p of projects) {
+      const l = p.linked?.find((x) => samePath(x.path, entry.link) && x.link.split(/[\\/]/).pop() === entry.name);
+      if (l) return { projectId: p.id, path: l.path };
+    }
+    return null;
+  };
+  const dialog = pending && (
+    <ConfirmDialog
+      title={t("files.linked.unlinkTitle")}
+      body={t("files.linked.unlinkBody")}
+      confirmLabel={t("files.linked.unlink")}
+      // eslint-disable-next-line i18next/no-literal-string -- dialog tone, not UI copy
+      tone="default"
+      onConfirm={() => {
+        const { projectId, path } = pending;
+        setPending(null);
+        void unlinkProjectFolder(projectId, path)
+          .then(refreshProjects)
+          .then(onDone)
+          .catch((e) => toast.error(e instanceof Error ? e.message : String(e)));
+      }}
+      onCancel={() => setPending(null)}
+    />
+  );
+  return { ownerOf, request: setPending, dialog };
+}
+
+/** A row's name, and — for a linked folder — a quiet tag saying so, with where
+ *  it really is on hover. */
+function EntryName({ entry }: { entry: DirEntry }) {
+  const { t } = useTranslation("pages");
+  return (
+    <>
+      <span className="flex-1 truncate">{entry.name}</span>
+      {entry.link && (
+        <span className="shrink-0 rounded px-1 text-[11px] text-muted" title={entry.link}>
+          {t("files.linked.tag")}
+        </span>
+      )}
+    </>
+  );
 }
 
 function humanSize(n: number): string {
@@ -44,13 +119,27 @@ function humanSize(n: number): string {
 
 /**
  * GLOBAL file explorer: browses from the base folder (Settings → Workspace),
- * which holds every session's dated folder — not the active session only.
+ * which contains the structured `projects/` and `sessions/` collections — not
+ * the active session only.
  * Directories are navigable via a breadcrumb; files open in the same viewers
  * used elsewhere (figures, tables, PDF, molecule, genome tracks, notebooks),
  * so all past work is reachable in one place.
  */
-export function FilesPage() {
-  const [dir, setDir] = useState(""); // base-relative; "" = the base folder
+export function FilesPage({
+  onOpenFile,
+  onClose,
+}: {
+  onOpenFile?: (entry: DirEntry) => void;
+  /** In a pane: the ✕ goes at the end of the breadcrumb row, since this page
+   *  has no title bar of its own and the pane adds none. */
+  onClose?: () => void;
+} = {}) {
+  const { t } = useTranslation(["pages", "common"]);
+  const isMobile = useIsMobile();
+  const overlayTitlebar = useOverlayTitlebar();
+  // Base-relative; "" = the base folder. Persisted client-side so returning to
+  // Files continues from the directory the user was browsing.
+  const [dir, setDirState] = useState(() => rememberedDirectory(GLOBAL_FILES_LOCATION));
   const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<DirEntry | null>(null);
@@ -60,12 +149,22 @@ export function FilesPage() {
     void workspaceBase().then(setBasePath).catch(() => {});
   }, []);
 
+  const setDir = (next: string) => {
+    rememberDirectory(GLOBAL_FILES_LOCATION, next);
+    setDirState(next);
+  };
+
   const load = useCallback(async (rel: string) => {
     setEntries(null);
     setError(null);
     try {
       setEntries(await listDir(rel, "base"));
     } catch (e) {
+      if (rel) {
+        rememberDirectory(GLOBAL_FILES_LOCATION, "");
+        setDirState("");
+        return;
+      }
       setError(e instanceof Error ? e.message : String(e));
       setEntries([]);
     }
@@ -74,22 +173,46 @@ export function FilesPage() {
   useEffect(() => {
     void load(dir);
   }, [dir, load]);
+  const unlink = useUnlinkFolder(() => void load(dir));
 
   const open = (entry: DirEntry) => {
     if (entry.isDir) {
       setSelected(null);
       setDir(entry.path);
-    } else {
-      setSelected(entry);
+      return;
     }
+    // In a pane the caller opens the file beside the tree; as a route there is
+    // nowhere to put it but here, so the page takes itself over.
+    if (onOpenFile) onOpenFile(entry);
+    else setSelected(entry);
   };
 
   const crumbs = dir ? dir.split("/") : [];
+  // In a pane the file opens BESIDE this one, so there is nothing to preview
+  // here: the tree takes the whole pane, the way a file tree does in VS Code or
+  // in Orca's sidebar. Keeping the preview column gave every Files pane a dead
+  // half reading "Select a file to preview it here" that could never fill.
+  const isTree = Boolean(onOpenFile);
 
+  // Phone-width: the fixed 288px list + preview can't share the screen, so the
+  // page becomes single-pane — the list fills the width, opening a file swaps
+  // to a full-width preview, and its Close button returns to the list.
   return (
     <div className="flex h-full min-h-0">
-      <div className="flex w-72 shrink-0 flex-col border-r border-border">
-        <div className="flex flex-wrap items-center gap-0.5 border-b border-border px-3 py-2.5 text-[13px]">
+      <div
+        className={cn(
+          "flex flex-col",
+          isTree
+            ? "w-full"
+            : cn("border-r border-border", isMobile ? cn("w-full", selected && "hidden") : "w-72 shrink-0"),
+        )}
+      >
+        {/* PANE_HEADER's 32px, so its line meets the preview header's; the
+            window drags from it since the page has no titlebar strip above. */}
+        <div
+          data-tauri-drag-region={overlayTitlebar || undefined}
+          className={cn(PANE_HEADER, "gap-0.5 overflow-x-auto whitespace-nowrap px-3 text-[13px]")}
+        >
           <button
             className={cn("rounded px-1 hover:bg-surface-2", dir ? "text-link" : "font-medium text-text")}
             onClick={() => setDir("")}
@@ -112,47 +235,68 @@ export function FilesPage() {
               </span>
             );
           })}
+          {onClose && (
+            <>
+              <div className="flex-1" />
+              <button
+                onClick={onClose}
+                aria-label={t("files.pane.closeAria")}
+                className="rounded p-1 text-muted hover:bg-border hover:text-error"
+              >
+                <X size={13} strokeWidth={1.5} />
+              </button>
+            </>
+          )}
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {entries === null && (
             <div className="flex items-center gap-2 p-2 text-sm text-muted">
-              <Loader2 size={14} className="animate-spin" /> Loading…
+              <Loader2 size={14} className="animate-spin" /> {t("files.loading")}
             </div>
           )}
           {error && <div className="p-2 text-sm text-error">{error}</div>}
           {entries && entries.length === 0 && !error && (
             <div className="p-2 text-sm text-muted">
-              {isTauri ? "This folder is empty." : "The file explorer is available in the desktop app."}
+              {isTauri || isGatewayWeb ? t("files.folderEmpty") : t("files.explorerUnavailableWeb")}
             </div>
           )}
           {entries?.map((entry) => (
-            <button
+            <FileContextMenu
               key={entry.path}
-              onClick={() => open(entry)}
-              className={cn(
-                "flex w-full items-center gap-2 rounded-input px-2 py-1.5 text-left text-[13px] hover:bg-surface-2",
-                selected?.path === entry.path ? "bg-surface-2 text-text" : "text-text/90",
-              )}
+              entry={entry}
+              root="base"
+              onUnlink={unlink.ownerOf(entry) ? () => unlink.request(unlink.ownerOf(entry)) : undefined}
             >
-              {iconFor(entry)}
-              <span className="flex-1 truncate">{entry.name}</span>
-              {!entry.isDir && <span className="shrink-0 text-[11px] text-muted">{humanSize(entry.size)}</span>}
-              {entry.isDir && <ChevronRight size={14} className="shrink-0 text-muted" />}
-            </button>
+              <button
+                onClick={() => open(entry)}
+                className={cn(
+                  "flex w-full items-center gap-2 rounded-input px-2 py-1.5 text-left text-[13px] hover:bg-surface-2",
+                  selected?.path === entry.path ? "bg-surface-2 text-text" : "text-text/90",
+                )}
+              >
+                {iconFor(entry)}
+                <EntryName entry={entry} />
+                {!entry.isDir && <span className="shrink-0 text-[11px] text-muted">{humanSize(entry.size)}</span>}
+                {entry.isDir && <ChevronRight size={14} className="shrink-0 text-muted" />}
+              </button>
+            </FileContextMenu>
           ))}
         </div>
       </div>
 
-      <div className="min-h-0 flex-1">
-        {selected ? (
-          <FilePreview key={selected.path} entry={selected} root="base" onClose={() => setSelected(null)} />
-        ) : (
-          <div className="flex h-full items-center justify-center p-8 text-center text-sm text-muted">
-            Select a file to preview it here.
-          </div>
-        )}
-      </div>
+      {unlink.dialog}
+      {!isTree && (
+        <div className={cn("min-h-0 flex-1", isMobile && !selected && "hidden")}>
+          {selected ? (
+            <FilePreview key={selected.path} entry={selected} root="base" onClose={() => setSelected(null)} />
+          ) : (
+            <div className="flex h-full items-center justify-center p-8 text-center text-sm text-muted">
+              {t("files.selectFilePrompt")}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -161,14 +305,17 @@ function FilePreview({
   entry,
   root,
   onClose,
+  controls,
 }: {
   entry: DirEntry;
   root: "workspace" | "base";
   onClose: () => void;
+  controls?: React.ReactNode;
 }) {
   const ext = extOf(entry.name);
-  if (ext === "ipynb") return <NotebookEditor path={entry.path} root={root} onClose={onClose} />;
-  const kind: PreviewKind = previewKind(ext);
+  if (ext === "ipynb")
+    return <NotebookEditor path={entry.path} root={root} onClose={onClose} controls={controls} />;
+  const kind: PreviewKind = previewKindForName(entry.name);
   return (
     <FilePreviewInspector
       data={{
@@ -180,6 +327,7 @@ function FilePreview({
         root,
       }}
       onClose={onClose}
+      controls={controls}
     />
   );
 }
@@ -190,29 +338,50 @@ function FilePreview({
  * the Files page itself is global). Clicking a file swaps the pane to its
  * preview; closing the preview returns to the list.
  */
-export function SessionFilesPane({ onClose }: { onClose: () => void }) {
+export function SessionFilesPane({
+  sessionId,
+  sessionDir,
+  onClose,
+  controls,
+}: {
+  sessionId: string;
+  sessionDir?: string;
+  onClose: () => void;
+  /** Pane-level header buttons (e.g. maximize), rendered before Close. */
+  controls?: React.ReactNode;
+}) {
+  const { t } = useTranslation(["pages", "common"]);
   const workspace = useRuntimeStore((s) => s.workspace);
-  const [dir, setDir] = useState("");
+  const isMobile = useIsMobile();
+  const navigate = useNavigate();
+  const locationKey = `session:${sessionId}`;
+  const [dir, setDirState] = useState(() => rememberedDirectory(locationKey));
   const [entries, setEntries] = useState<DirEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<DirEntry | null>(null);
+  const [reloads, setReloads] = useState(0);
 
-  // A session switch moves the active folder — restart at its root.
-  useEffect(() => {
+  const setDir = (next: string) => {
     setSelected(null);
-    setDir("");
-  }, [workspace]);
+    rememberDirectory(locationKey, next);
+    setDirState(next);
+  };
 
   useEffect(() => {
     let cancelled = false;
     setEntries(null);
     setError(null);
-    listDir(dir, "workspace")
+    listDir(dir, "workspace", sessionDir)
       .then((e) => {
         if (!cancelled) setEntries(e);
       })
       .catch((e) => {
         if (!cancelled) {
+          if (dir) {
+            rememberDirectory(locationKey, "");
+            setDirState("");
+            return;
+          }
           setError(e instanceof Error ? e.message : String(e));
           setEntries([]);
         }
@@ -220,30 +389,64 @@ export function SessionFilesPane({ onClose }: { onClose: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [dir, workspace]);
+  }, [dir, locationKey, sessionDir, reloads]);
+  const unlink = useUnlinkFolder(() => setReloads((n) => n + 1));
+
+  // A linked folder lives outside this session's folder — this pane cannot go
+  // there — so it opens where it really is, in the Files explorer: beside the
+  // conversation on desktop, as the page on phone and web.
+  const [base, setBase] = useState<string | null>(null);
+  useEffect(() => {
+    void workspaceBase().then(setBase).catch(() => {});
+  }, []);
+  const openLinked = (target: string) => {
+    if (!base || !isWithin(target, base) || samePath(target, base)) {
+      toast.error(t("files.linked.outsideBase", { path: target }));
+      return;
+    }
+    rememberDirectory(GLOBAL_FILES_LOCATION, pathKey(target).slice(pathKey(base).length + 1));
+    // eslint-disable-next-line i18next/no-literal-string -- PaneContent kind, not UI copy
+    if (!isMobile) useLayoutStore.getState().openContentPane({ kind: "files" });
+    else navigate("/files");
+  };
 
   if (selected) {
-    return <FilePreview entry={selected} root="workspace" onClose={() => setSelected(null)} />;
+    return (
+      <FilePreview
+        entry={selected}
+        root="workspace"
+        onClose={() => setSelected(null)}
+        controls={controls}
+      />
+    );
   }
 
   const crumbs = dir ? dir.split("/") : [];
   return (
     <div className="flex h-full flex-col">
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
-        <Folder size={14} className="shrink-0 text-muted" />
-        <span className="truncate text-sm font-medium text-text" title={workspace ?? undefined}>
-          {baseName(workspace)}
+      {unlink.dialog}
+      <div className={PANE_HEADER}>
+        <PaneTitlebarInset />
+        <Folder size={13} strokeWidth={1.5} className="shrink-0 text-muted" />
+        <span
+          className="min-w-0 truncate text-[13px] font-medium text-text"
+          title={sessionDir ?? workspace ?? undefined}
+        >
+          {baseName(sessionDir ?? workspace)}
         </span>
-        <span className="text-xs text-muted">this session's folder</span>
+        <span className="shrink-0 truncate text-[11px] text-muted">
+          {t("files.pane.subtitle")}
+        </span>
         <div className="flex-1" />
-        <button className="text-muted hover:text-text" aria-label="Close files" onClick={onClose}>
-          <X size={16} />
+        {controls}
+        <button className={PANE_ICON_BUTTON} aria-label={t("files.pane.closeAria")} onClick={onClose}>
+          <X size={13} strokeWidth={1.5} />
         </button>
       </div>
       {crumbs.length > 0 && (
-        <div className="flex flex-wrap items-center gap-0.5 border-b border-border px-3 py-2 text-[12px]">
+        <div className="flex flex-wrap items-center gap-0.5 border-b border-faint px-3 py-2 text-[12px]">
           <button className="rounded px-1 text-link hover:bg-surface-2" onClick={() => setDir("")}>
-            {baseName(workspace)}
+            {baseName(sessionDir ?? workspace)}
           </button>
           {crumbs.map((part, i) => {
             const to = crumbs.slice(0, i + 1).join("/");
@@ -265,24 +468,32 @@ export function SessionFilesPane({ onClose }: { onClose: () => void }) {
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
         {entries === null && (
           <div className="flex items-center gap-2 p-2 text-sm text-muted">
-            <Loader2 size={14} className="animate-spin" /> Loading…
+            <Loader2 size={14} className="animate-spin" /> {t("files.loading")}
           </div>
         )}
         {error && <div className="p-2 text-sm text-error">{error}</div>}
         {entries && entries.length === 0 && !error && (
-          <div className="p-2 text-sm text-muted">This folder is empty.</div>
+          <div className="p-2 text-sm text-muted">{t("files.folderEmpty")}</div>
         )}
         {entries?.map((entry) => (
-          <button
+          <FileContextMenu
             key={entry.path}
-            onClick={() => (entry.isDir ? setDir(entry.path) : setSelected(entry))}
-            className="flex w-full items-center gap-2 rounded-input px-2 py-1.5 text-left text-[13px] text-text/90 hover:bg-surface-2"
+            entry={entry}
+            root="workspace"
+            onUnlink={unlink.ownerOf(entry) ? () => unlink.request(unlink.ownerOf(entry)) : undefined}
           >
-            {iconFor(entry)}
-            <span className="flex-1 truncate">{entry.name}</span>
-            {!entry.isDir && <span className="shrink-0 text-[11px] text-muted">{humanSize(entry.size)}</span>}
-            {entry.isDir && <ChevronRight size={14} className="shrink-0 text-muted" />}
-          </button>
+            <button
+              onClick={() =>
+                entry.link ? openLinked(entry.link) : entry.isDir ? setDir(entry.path) : setSelected(entry)
+              }
+              className="flex w-full items-center gap-2 rounded-input px-2 py-1.5 text-left text-[13px] text-text/90 hover:bg-surface-2"
+            >
+              {iconFor(entry)}
+              <EntryName entry={entry} />
+              {!entry.isDir && <span className="shrink-0 text-[11px] text-muted">{humanSize(entry.size)}</span>}
+              {entry.isDir && <ChevronRight size={14} className="shrink-0 text-muted" />}
+            </button>
+          </FileContextMenu>
         ))}
       </div>
     </div>

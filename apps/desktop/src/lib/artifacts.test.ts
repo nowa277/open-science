@@ -4,10 +4,12 @@ import type { ArtifactInspector } from "@ai4s/shared";
 import {
   artifactBlockToInspector,
   deriveArtifact,
+  deriveArtifactPresentation,
   extractArtifactRefs,
   extToKind,
   fileInspectorFromBlock,
   previewKind,
+  previewKindForName,
   refToArtifactBlock,
   resolveArtifactContent,
 } from "./artifacts";
@@ -60,6 +62,89 @@ describe("deriveArtifact", () => {
   });
 });
 
+describe("deriveArtifactPresentation", () => {
+  it("turns a successful inline tool call into a titled native preview artifact", () => {
+    const result = deriveArtifactPresentation(
+      write(
+        {
+          path: "figures/embedding.png",
+          display: "inline",
+          title: "Cell embedding",
+        },
+        { tool: "present_artifact" },
+      ),
+    );
+    expect(result).toMatchObject({
+      display: "inline",
+      target: "current-screen",
+      artifact: {
+        path: "figures/embedding.png",
+        artifact: "figure",
+        presentation: { mode: "inline", title: "Cell embedding" },
+      },
+    });
+  });
+
+  it("keeps a valid panel placement and rejects incomplete or failed calls", () => {
+    expect(
+      deriveArtifactPresentation(
+        write(
+          { path: "results/summary.csv", display: "panel", placement: "bottom" },
+          { tool: "present_artifact" },
+        ),
+      ),
+    ).toMatchObject({
+      display: "panel",
+      placement: "bottom",
+      target: "current-screen",
+      artifact: { presentation: { mode: "panel" } },
+    });
+    // An unknown or absent placement leaves the choice to the layout store.
+    expect(
+      deriveArtifactPresentation(
+        write(
+          { path: "results/summary.csv", display: "panel", placement: "bottom-right" },
+          { tool: "present_artifact" },
+        ),
+      )?.placement,
+    ).toBeUndefined();
+    expect(
+      deriveArtifactPresentation(
+        write({ path: "results/summary.csv", display: "panel" }, { tool: "present_artifact" }),
+      )?.placement,
+    ).toBeUndefined();
+    expect(
+      deriveArtifactPresentation(
+        write({ path: "a.png", display: "panel" }, { tool: "present_artifact", status: "failed" }),
+      ),
+    ).toBeNull();
+    expect(
+      deriveArtifactPresentation(
+        write({ display: "inline" }, { tool: "present_artifact" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps explicit new Screen and dedicated Session targets", () => {
+    expect(
+      deriveArtifactPresentation(
+        write(
+          { path: "report.html", display: "panel", target: "new-screen" },
+          { tool: "present_artifact" },
+        ),
+      )?.target,
+    ).toBe("new-screen");
+    expect(
+      deriveArtifactPresentation(
+        write(
+          { path: "report.html", display: "panel", target: "new-session" },
+          { tool: "present_artifact" },
+        ),
+      )?.target,
+    ).toBe("new-session");
+  });
+});
+
 describe("resolveArtifactContent", () => {
   const data: ArtifactInspector = {
     variant: "artifact",
@@ -107,6 +192,11 @@ describe("extractArtifactRefs", () => {
     const md = "Wrote project.docx, project.xlsx and project.pptx.";
     expect(extractArtifactRefs(md)).toEqual(["project.docx", "project.xlsx", "project.pptx"]);
   });
+
+  it("finds files named in non-ASCII scripts (deliverables are named in the user's language)", () => {
+    const md = "已交付：青云录_详细剧情梳理.docx，图在 图表/年度趋势.png。";
+    expect(extractArtifactRefs(md)).toEqual(["青云录_详细剧情梳理.docx", "图表/年度趋势.png"]);
+  });
 });
 
 describe("previewKind", () => {
@@ -141,6 +231,28 @@ describe("previewKind", () => {
     ]) {
       expect(previewKind(ext)).toBe("molecule");
     }
+  });
+
+  it("renders FITS astronomy files with the FITS viewer", () => {
+    for (const ext of ["fits", "fit", "fts"]) expect(previewKind(ext)).toBe("fits");
+  });
+});
+
+describe("previewKindForName", () => {
+  it("recognizes extensionless VASP files by filename", () => {
+    expect(previewKindForName("DOSCAR")).toBe("dos");
+    expect(previewKindForName("run/DOSCAR")).toBe("dos");
+    expect(previewKindForName("DOSCAR.dat")).toBe("dos");
+    expect(previewKindForName("nacl.dos")).toBe("dos");
+    expect(previewKindForName("EIGENVAL")).toBe("bands");
+    expect(previewKindForName("run/EIGENVAL")).toBe("bands");
+  });
+
+  it("falls back to the extension registry for everything else", () => {
+    expect(previewKindForName("sky.fits")).toBe("fits");
+    expect(previewKindForName("plot.png")).toBe("image");
+    expect(previewKindForName("notes.md")).toBe("markdown");
+    expect(previewKindForName("main.py")).toBe("text");
   });
 });
 

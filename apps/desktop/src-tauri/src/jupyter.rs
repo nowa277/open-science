@@ -10,12 +10,31 @@ use tauri_plugin_shell::ShellExt;
 
 use crate::runtime::{free_port, workspace_dir};
 
-// Pinned per datalayer/jupyter-mcp-server's documented requirements.
+// Pinned per datalayer/jupyter-mcp-server's documented requirements, plus the
+// core scientific stack: this env is now the DEFAULT interpreter for the app's
+// own notebook Run button (kernel::python_bin), so `import numpy/pandas` must
+// work out of the box — an empty jupyter-only env would make the unified kernel
+// useless for real work. scipy/statsmodels/pyDOE3 extend that stack to
+// design-of-experiments analysis — response-surface fits, ANOVA, Tukey/Dunnett
+// post-hoc tests, main-effects plots, and Box-Behnken/CCD designs — the same
+// stack the domain-check bioprocess rules assume is available.
+//
+// The ~50 MB they add is not paid at install or at launch: nothing here ships
+// in the bundle, and this list is only ever installed by setup_jupyter, which
+// the user starts from Settings and which already warns that the first run
+// downloads a few hundred MB. A user who never enables Jupyter never fetches
+// any of it.
 const PIP_SPEC: &[&str] = &[
     "jupyterlab==4.4.1",
     "jupyter-collaboration==4.0.2",
     "jupyter-mcp-server",
     "ipykernel",
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "scipy",
+    "statsmodels",
+    "pyDOE3",
 ];
 
 #[derive(Default)]
@@ -57,7 +76,7 @@ fn kill_orphan_jupyter(app: &AppHandle) {
     #[cfg(unix)]
     if let Ok(dir) = env_dir(app) {
         let pattern = format!("{}/bin/jupyter-lab", dir.to_string_lossy());
-        let _ = std::process::Command::new("pkill").args(["-9", "-f", &pattern]).output();
+        let _ = crate::runtime::quiet_command("pkill").args(["-9", "-f", &pattern]).output();
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
     // Windows: taskkill the recorded PID, filtered to python.exe so a recycled
@@ -66,7 +85,7 @@ fn kill_orphan_jupyter(app: &AppHandle) {
     if let Ok(path) = pid_path(app) {
         if let Ok(pid) = std::fs::read_to_string(&path).map(|s| s.trim().to_string()) {
             if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
-                let _ = std::process::Command::new("taskkill")
+                let _ = crate::runtime::quiet_command("taskkill")
                     .args([
                         "/FI",
                         &format!("PID eq {pid}"),
@@ -82,12 +101,22 @@ fn kill_orphan_jupyter(app: &AppHandle) {
     }
 }
 
-fn bin(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
+/// Path to a binary in the managed env (provisioned or not — callers check
+/// existence). Also read by the Skills-page tool probe, which must look here
+/// because this env is deliberately off any PATH (#68).
+pub(crate) fn env_bin(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     let dir = env_dir(app)?;
     #[cfg(windows)]
     return Ok(dir.join("Scripts").join(format!("{name}.exe")));
     #[cfg(not(windows))]
     Ok(dir.join("bin").join(name))
+}
+
+/// The managed env's Python, if provisioned. Doubles as the local kernel's
+/// DEFAULT interpreter (kernel::python_bin), so the app's Run button and the
+/// agent's Jupyter MCP share one Python — same packages, same results.
+pub(crate) fn env_python(app: &AppHandle) -> Option<PathBuf> {
+    env_bin(app, "python").ok().filter(|p| p.exists())
 }
 
 /// Port + token are chosen once at setup and reused so the MCP config entry
@@ -103,25 +132,11 @@ fn load_meta(app: &AppHandle) -> Option<ServerMeta> {
     serde_json::from_str(&text).ok()
 }
 
+// CSPRNG on every platform — the old Windows fallback (pid + nanos) was
+// guessable, and this token is the only thing between localhost and the
+// Jupyter server.
 fn random_token() -> String {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 16];
-            if f.read_exact(&mut buf).is_ok() {
-                return buf.iter().map(|b| format!("{b:02x}")).collect();
-            }
-        }
-    }
-    format!(
-        "{:x}{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    )
+    crate::runtime::random_hex(16)
 }
 
 #[derive(serde::Serialize)]
@@ -135,7 +150,7 @@ pub struct JupyterStatus {
 }
 
 fn status_of(app: &AppHandle, state: &JupyterState) -> JupyterStatus {
-    let installed = bin(app, "jupyter-lab").map(|p| p.exists()).unwrap_or(false);
+    let installed = env_bin(app, "jupyter-lab").map(|p| p.exists()).unwrap_or(false);
     let running = *state.running.lock().unwrap();
     let meta = load_meta(app);
     JupyterStatus {
@@ -143,7 +158,7 @@ fn status_of(app: &AppHandle, state: &JupyterState) -> JupyterStatus {
         running,
         url: meta.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port)),
         token: meta.map(|m| m.token),
-        mcp_command: bin(app, "jupyter-mcp-server")
+        mcp_command: env_bin(app, "jupyter-mcp-server")
             .ok()
             .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().to_string()),
@@ -157,25 +172,22 @@ pub fn jupyter_status(app: AppHandle, state: State<'_, JupyterState>) -> Jupyter
 
 /// Provision the isolated Jupyter environment with the bundled uv. First run
 /// downloads a managed Python + JupyterLab (a few hundred MB into app data);
-/// takes a few minutes. Async so the UI stays responsive.
+/// takes a few minutes. Streams progress as `setup-progress` events and fails
+/// with a readable error when a download stalls (see uv::run_uv).
 #[tauri::command]
 pub async fn setup_jupyter(app: AppHandle) -> Result<(), String> {
     let dir = env_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
-    let venv = app
-        .shell()
-        .sidecar("uv")
-        .map_err(|e| format!("uv sidecar not found: {e}"))?
-        .args(["venv", &dir.to_string_lossy(), "--python", "3.12", "--allow-existing"])
-        .output()
-        .await
-        .map_err(|e| format!("uv venv failed to run: {e}"))?;
-    if !venv.status.success() {
-        return Err(format!("uv venv failed: {}", String::from_utf8_lossy(&venv.stderr)));
+    // Same Windows lock-avoidance as setup_science_mcp (#10): `uv venv`
+    // rewrites the env's interpreter even with --allow-existing, and a running
+    // jupyter-lab holds python.exe — re-running Setup would fail. Only create
+    // the venv when its interpreter is missing; pip install is incremental.
+    if env_python(&app).is_none() {
+        crate::uv::create_venv(&app, "jupyter", &dir).await?;
     }
 
-    let py = bin(&app, "python")?;
+    let py = env_bin(&app, "python")?;
     let mut args = vec![
         "pip".to_string(),
         "install".to_string(),
@@ -183,20 +195,7 @@ pub async fn setup_jupyter(app: AppHandle) -> Result<(), String> {
         py.to_string_lossy().to_string(),
     ];
     args.extend(PIP_SPEC.iter().map(|s| s.to_string()));
-    let install = app
-        .shell()
-        .sidecar("uv")
-        .map_err(|e| format!("uv sidecar not found: {e}"))?
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| format!("uv pip install failed to run: {e}"))?;
-    if !install.status.success() {
-        return Err(format!(
-            "uv pip install failed: {}",
-            String::from_utf8_lossy(&install.stderr)
-        ));
-    }
+    crate::uv::run_uv(&app, "jupyter", args, "uv pip install").await?;
 
     // Fix port + token once so the MCP config entry stays valid.
     if load_meta(&app).is_none() {
@@ -211,8 +210,9 @@ pub async fn setup_jupyter(app: AppHandle) -> Result<(), String> {
 }
 
 /// Start the managed headless jupyter-lab (idempotent). Root dir = workspace,
-/// so the agent and the app's Notebooks page see the same files.
-#[tauri::command]
+/// so the agent and the app's Notebooks page see the same files. `async`: the
+/// orphan cleanup alone (taskkill + settle delay) would freeze the UI thread.
+#[tauri::command(async)]
 pub fn start_jupyter(app: AppHandle, state: State<'_, JupyterState>) -> Result<JupyterStatus, String> {
     let _guard = state.lifecycle.lock().unwrap();
     if *state.running.lock().unwrap() {
@@ -224,7 +224,7 @@ pub fn start_jupyter(app: AppHandle, state: State<'_, JupyterState>) -> Result<J
 /// Spawn jupyter-lab rooted in the CURRENT active workspace. Caller holds the
 /// lifecycle lock and has ensured no managed instance is running.
 fn spawn_lab(app: &AppHandle, state: &JupyterState) -> Result<JupyterStatus, String> {
-    let lab = bin(app, "jupyter-lab")?;
+    let lab = env_bin(app, "jupyter-lab")?;
     if !lab.exists() {
         return Err("Jupyter is not set up yet".into());
     }

@@ -1,321 +1,375 @@
-import { useEffect, useRef } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { FolderOpen, Loader2, NotebookPen, PlugZap } from "lucide-react";
-import { DRAFT_KEY, rootSessionOf, useRuntimeStore } from "@/lib/runtime";
-import { fileInspectorFromBlock } from "@/lib/artifacts";
-import { useScrollMemory } from "@/lib/scrollMemory";
-import { BlockList, type BlockHandlers } from "@/components/thread/BlockList";
-import { Composer } from "@/components/thread/Composer";
-import { baseName, WorkspaceChip } from "@/components/thread/WorkspaceChip";
-import { WorkflowStarters } from "@/components/thread/WorkflowStarters";
-import { InteractionPrompt } from "@/components/thread/InteractionPrompt";
-import { InspectorShell } from "@/components/inspector/InspectorShell";
-import { SessionFilesPane } from "./FilesPage";
-import { cn } from "@/lib/cn";
+import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { useRuntimeStore } from "@/lib/runtime";
+import { findLeaf, leaves, recentScreens, useLayoutStore } from "@/lib/layout";
+import { projectIdForGroup } from "@/lib/projectScope";
+import { useIsMobile } from "@/lib/useIsMobile";
+import { Leaf, PaneTree } from "@/components/session/PaneTree";
+import { GroupTabs } from "@/components/session/GroupTabs";
+import { EmptyGroup } from "@/components/session/EmptyGroup";
+import { MobileScreenBar } from "@/components/session/MobileScreenBar";
+import { MobileToolSlot, PANE_MENU_ATTR } from "@/components/session/mobileChrome";
 
-/** Live agent session backed by the OpenCode runtime. `/live` (no id) is a blank draft;
- *  the session is created lazily on the first message, then the URL updates to /live/:id. */
+/** How many screens are kept alive at once, the active one and the ones
+ *  visited before it, every one of them warm (see `screenVisibility`). A warm
+ *  Screen costs no layout while hidden, and returning to one keeps its layout,
+ *  where one rebuilt from `display: none` or from scratch costs 30-250ms of
+ *  layout in the frame that shows it. Twenty covers a workbench of fifteen
+ *  Screens in rotation (2026-12-28); past it the least recent is dropped, and
+ *  rebuilding it later loses nothing that matters: unsent text, scroll
+ *  positions, threads and running turns all live outside the components. */
+const MOUNTED_SCREENS = 20;
+
+/**
+ * Live agent surface. Owns the split-layout ↔ runtime plumbing: it keeps the
+ * URL and the single directory-scoped stream (`openSession`) in step with the
+ * FOCUSED pane, and renders either a single session (one pane, or the web /
+ * phone fallback where tiling can't work) or the ghostty-style pane tree.
+ *
+ * Per-session concerns (thread, composer, right pane) live in SessionView; this
+ * wrapper never reads them, so a background pane's SSE folds don't repaint it.
+ */
+/**
+ * How a Screen is hidden: kept mounted and warm, so switching back is instant.
+ * It must be BOTH `invisible` and `content-visibility: hidden`.
+ * `content-visibility` alone skips its layout, the point of keeping it warm
+ * cheaply, but the element still takes part in HIT TESTING, so a warm Screen
+ * sat over the live one as an invisible sheet that swallowed every wheel,
+ * click and keystroke: the conversation would not scroll and no terminal would
+ * take input. `visibility: hidden` is what makes a subtree untouchable.
+ */
+export function screenVisibility(isActive: boolean): { className: string; style?: React.CSSProperties } {
+  return isActive
+    ? { className: "absolute inset-0" }
+    : { className: "absolute inset-0 invisible", style: { contentVisibility: "hidden" } };
+}
+
+/** The panes of `leafIds` still waiting to be shown, the focused one first. */
+export function revealOrder(leafIds: string[], focused: string | null, shown: ReadonlySet<string>): string[] {
+  const waiting = leafIds.filter((id) => !shown.has(id));
+  return focused && waiting.includes(focused) ? [focused, ...waiting.filter((id) => id !== focused)] : waiting;
+}
+
 export function LiveSessionPage() {
-  const { sessionId } = useParams();
+  const params = useParams();
   const navigate = useNavigate();
-  const {
-    status,
-    switching,
-    sending,
-    runningSessions,
-    serverUrl,
-    sessions,
-    currentId,
-    threads,
-    error,
-    questions,
-    permissions,
-    sessionParents,
-    workspace,
-    panes,
-    commands,
-    connect,
-    openSession,
-    startDraft,
-    sendPrompt,
-    runShell,
-    runCommand,
-    openArtifact,
-    closeArtifact,
-    setShowFiles,
-    answerQuestion,
-    rejectQuestion,
-    replyPermission,
-  } = useRuntimeStore();
+  const location = useLocation();
 
-  // A deliberate workspace move restarts the sidecar — expected and brief, so
-  // the UI stays "connected" (no badge flip, no Connect button, no help card).
-  // Only a real failure (retry window exhausted, switching cleared) surfaces.
+  const tree = useLayoutStore((s) => s.tree);
+  const groups = useLayoutStore((s) => s.groups);
+  const activeGroupId = useLayoutStore((s) => s.activeGroupId);
+  const focusedLeafId = useLayoutStore((s) => s.focusedLeafId);
+  const pruneSessions = useLayoutStore((s) => s.pruneSessions);
+  const focusedLeaf = tree && focusedLeafId ? findLeaf(tree, focusedLeafId) : null;
+  const focusedSid = focusedLeaf?.sessionId ?? null;
+
+  const status = useRuntimeStore((s) => s.status);
+  const switching = useRuntimeStore((s) => s.switching);
+  const sessions = useRuntimeStore((s) => s.sessions);
+  const workspace = useRuntimeStore((s) => s.workspace);
+  // Turns and compactions alike: either can end while its folder's stream is shut.
+  const runningCount = useRuntimeStore(
+    (s) => Object.keys(s.runningSessions).length + Object.keys(s.compactingSessions).length,
+  );
+  const openSession = useRuntimeStore((s) => s.openSession);
+  const loadHistory = useRuntimeStore((s) => s.loadHistory);
+  const resetDraftView = useRuntimeStore((s) => s.resetDraftView);
+  const reconcileRunning = useRuntimeStore((s) => s.reconcileRunning);
+  const syncPaneStreams = useRuntimeStore((s) => s.syncPaneStreams);
+
   const connected = status === "ready" || switching;
-  const connecting = status === "connecting" && !switching;
-  const displayStatus = switching ? "ready" : status;
+  const sessionDir = sessions.find((s) => s.id === focusedSid)?.directory;
 
-  useEffect(() => {
-    if (sessionId) void openSession(sessionId);
-    else startDraft(); // blank draft — no session created yet (#3)
-  }, [sessionId, openSession, startDraft]);
+  const isMobile = useIsMobile();
+  // Tiling can't work on a phone — show the focused pane alone (the tree is
+  // kept, so it returns when there's room again). Wider than that, desktop or
+  // web, we ALWAYS render the tree, even for a lone pane, so it stays a drop
+  // target for docking the first dragged-in session.
+  const singlePane = isMobile;
 
-  // All three composer paths reflect a freshly-created session in the URL.
-  const afterTurn = (id: string | null) => {
-    if (id && !sessionId) navigate(`/live/${id}`);
-  };
-  const onSend = async (text: string) => afterTurn(await sendPrompt(text));
-  const onRunShell = async (command: string) => afterTurn(await runShell(command));
-  const onRunCommand = async (name: string, args: string) => afterTurn(await runCommand(name, args));
-
-  // Interactions from the thread/inspector fold back into the conversation as follow-up prompts.
-  const handlers: BlockHandlers = {
-    onArtifactOpen: openArtifact,
-    onFigureComment: (a, title) =>
-      void sendPrompt(`On the figure ${title}, at (${a.x.toFixed(0)}%, ${a.y.toFixed(0)}%): ${a.note}`),
-  };
-  const onEvaluate = (expr: string) => void sendPrompt(`Evaluate in the notebook kernel:\n\`\`\`python\n${expr}\n\`\`\``);
-
-  // A draft shows its local thread (the first message echoes there instantly,
-  // before any session exists) — it is grafted onto the session id on create.
-  const thread = currentId ? threads[currentId] : threads[DRAFT_KEY];
-  // Opening a session fetches its history (cross-folder opens also restart the
-  // sidecar) — show skeleton shapes meanwhile, never a blank page.
-  const historyLoading = connected && !!sessionId && !thread?.loaded;
-  const title = sessions.find((s) => s.id === currentId)?.title;
-  const isEmpty = !thread || thread.blocks.length === 0;
-  // The turn lifecycle: `sending` covers click → POST accepted (incl. the
-  // dated-folder setup on a first message); `running` covers the agent
-  // working until session.idle. Together they lock the composer and show the
-  // working indicator, so a sent message is never silently "nowhere".
-  const running = !!(currentId && runningSessions[currentId]);
-  const working = sending || running;
-
-  // The oldest unanswered request blocks the run — surface it. Requests from
-  // subagents carry their CHILD session id; resolve through the parent chain
-  // so they still land in the conversation the user is looking at.
-  const belongsHere = (sid: string) =>
-    !!currentId && (sid === currentId || rootSessionOf(sessionParents, sid) === currentId);
-  const activeQuestion = questions.find((q) => belongsHere(q.sessionId));
-  const activePermission = permissions.find((p) => belongsHere(p.sessionId));
-  const activeRequest = activeQuestion ?? activePermission;
-  // Name the subagent on the card when the ask isn't from the main agent.
-  const requestOrigin =
-    activeRequest && activeRequest.sessionId !== currentId
-      ? (sessions.find((s) => s.id === activeRequest.sessionId)?.title ?? "a subagent")
-      : undefined;
-
-  // Notebooks the agent touched in THIS session — the conversation ↔ notebook map.
-  const sessionNotebooks = (thread?.blocks ?? []).filter(
-    (b): b is Extract<typeof b, { kind: "artifact" }> =>
-      b.kind === "artifact" && b.filename.endsWith(".ipynb"),
-  );
-  const uniqueNotebooks = [...new Map(sessionNotebooks.map((b) => [b.path, b])).values()];
-
-  // The right pane belongs to the session: each one remembers its own open
-  // artifact or Files browser (mutually exclusive, enforced by the store) and
-  // gets it back when the user returns.
-  const pane = panes[currentId ?? DRAFT_KEY];
-  const activeArtifact = pane?.artifact ?? null;
-  const showFiles = !activeArtifact && !!pane?.showFiles;
-
-  // Conversation scroll position, per session — restored once history is in.
-  const chatRef = useRef<HTMLDivElement>(null);
-  const onChatScroll = useScrollMemory(chatRef, `chat:${currentId ?? DRAFT_KEY}`, !historyLoading);
-
-  // When the agent starts working a notebook (Jupyter MCP), open it beside the
-  // chat automatically — once per notebook, so a manual close stays closed.
-  const autoOpened = useRef(new Set<string>());
-  useEffect(() => {
-    const agentNb = uniqueNotebooks.find(
-      (b) => b.tool.toLowerCase().includes("jupyter") && !autoOpened.current.has(b.path),
-    );
-    if (agentNb) {
-      autoOpened.current.add(agentNb.path);
-      openArtifact(agentNb);
+  // Every DISTINCT folder shown across the panes — background streams keep the
+  // non-foreground ones live so different projects stream concurrently. In the
+  // single-pane fallback only the focused pane renders, so no background streams
+  // are wanted (the foreground stream covers it).
+  const paneDirs = useMemo(() => {
+    if (singlePane || !tree) return [];
+    const dirs = new Set<string>();
+    for (const l of leaves(tree)) {
+      if (!l.sessionId) continue;
+      const d = sessions.find((s) => s.id === l.sessionId)?.directory;
+      if (d) dirs.add(d);
     }
+    return [...dirs];
+  }, [singlePane, tree, sessions]);
+  const paneDirsKey = paneDirs.join("|");
+  useEffect(() => {
+    syncPaneStreams(paneDirs);
+    // Re-runs on pane-set, folder-resolution, and foreground-folder changes
+    // (syncPaneStreams excludes whatever folder the foreground stream covers).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uniqueNotebooks.length]);
+  }, [paneDirsKey, workspace, connected, syncPaneStreams]);
 
-  return (
-    <div className="flex h-full min-w-0">
-      <div className="flex h-full min-w-0 flex-1 flex-col">
-        <div className="flex items-center gap-2 border-b border-border px-6 py-2.5">
-          <h1 className="truncate text-[13px] font-medium text-text">
-            {/* A URL with a session id is never a draft — while its title or
-                history is still loading (cross-folder opens take a moment),
-                stay blank rather than flashing the "New session" empty state. */}
-            {sessionId ? (title ?? "") : "New session"}
-          </h1>
-          <WorkspaceChip />
-          <div className="flex-1" />
-          <ConnBadge status={displayStatus} />
-          {uniqueNotebooks.map((nb) => (
-            <button
-              key={nb.path}
-              onClick={() => openArtifact(nb)}
-              className={cn(
-                "flex items-center gap-1 rounded-input px-2 py-1 font-mono text-xs ring-1 ring-border hover:bg-surface-2",
-                activeArtifact?.path === nb.path ? "bg-surface-2 text-text" : "bg-surface text-muted",
-              )}
-              title={`Open ${nb.path} — the agent works on this notebook in this session`}
-            >
-              <NotebookPen size={11} />
-              <span className="max-w-[180px] truncate">{nb.filename}</span>
-            </button>
-          ))}
-          <button
-            onClick={() => setShowFiles(!showFiles)}
-            className={cn(
-              "flex items-center gap-1 rounded-input px-2 py-1 text-xs ring-1 ring-border hover:bg-surface-2",
-              showFiles ? "bg-surface-2 text-text" : "bg-surface text-muted",
-            )}
-            title={`Browse this session's folder beside the chat${workspace ? ` — ${workspace}` : ""}`}
-            aria-pressed={showFiles}
-          >
-            <FolderOpen size={12} />
-            {/* An open session's folder is a fact — the toggle names it, replacing
-                a separate folder chip (one element for "this session's files"). */}
-            <span className="max-w-[160px] truncate">
-              {sessionId && workspace ? baseName(workspace) : "Files"}
-            </span>
-          </button>
-          {!connected && (
-            <button
-              onClick={connect}
-              disabled={connecting}
-              className="flex items-center gap-1.5 rounded-input bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg hover:opacity-90 disabled:opacity-50"
-            >
-              {connecting ? <Loader2 size={13} className="animate-spin" /> : <PlugZap size={13} />}
-              Connect
-            </button>
-          )}
-        </div>
+  // URL → focus: sidebar navigation / deep-links / reload land the target
+  // session in a pane. If another pane already shows it, focus THAT pane rather
+  // than duplicating it into the focused one; otherwise bind it onto the focused
+  // pane. Read fresh layout state so this reacts only to real URL changes.
+  const urlId = params.sessionId ?? null;
+  useEffect(() => {
+    // A bare "/live" names no session, so it says nothing about any pane. It is
+    // where every launch lands (the index route redirects here), and binding
+    // that "nothing" onto the focused pane turned the restored conversation
+    // into a new draft on every relaunch. Whoever wants a draft makes one
+    // before navigating here (/new, /clear, "New").
+    if (!urlId) return;
+    const st = useLayoutStore.getState();
+    const leaf = st.tree && st.focusedLeafId ? findLeaf(st.tree, st.focusedLeafId) : null;
+    if (leaf?.sessionId === urlId) return;
+    // Already shown in the ACTIVE group → just focus that pane.
+    if (st.tree) {
+      const inActive = leaves(st.tree).find((l) => l.sessionId === urlId);
+      if (inActive) {
+        st.focusLeaf(inActive.id);
+        return;
+      }
+    }
+    // Shown in ANOTHER group (e.g. Back after a group switch) → switch to that
+    // group and focus it, rather than clobbering the active group's pane.
+    for (const g of st.groups) {
+      if (g.id === st.activeGroupId || !g.tree) continue;
+      const hit = leaves(g.tree).find((l) => l.sessionId === urlId);
+      if (hit) {
+        st.setActiveGroup(g.id);
+        st.focusLeaf(hit.id);
+        return;
+      }
+    }
+    // Brand-new target: fill an empty group, else bind onto the active focus.
+    if (!st.tree || !st.focusedLeafId) {
+      st.reset(urlId);
+      return;
+    }
+    st.bindSession(st.focusedLeafId, urlId);
+  }, [urlId]);
 
-        <div ref={chatRef} onScroll={onChatScroll} className="flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[760px] flex-col gap-4 px-8 py-6">
-            {/* Deliberate workspace switches don't render anything at all (they're
-                masked as connected); a genuine boot/reconnect shows only the
-                header badge's pulsing dot — anything appearing and disappearing
-                in the content flow makes the page jump. The help card is for
-                real error/offline states. */}
-            {!connected && !connecting && (
-              <div className="rounded-card border border-border bg-surface p-5 shadow-card">
-                <div className="text-sm font-medium text-text">OpenCode runtime</div>
-                <p className="mt-1 text-sm text-muted">
-                  The desktop app runs a bundled OpenCode automatically. In the browser, start one with{" "}
-                  <span className="font-mono">opencode serve</span> and connect.
-                </p>
-                <div className="mt-3 rounded-input bg-surface-2 px-3 py-2 font-mono text-xs text-text">
-                  {serverUrl}
-                </div>
-              </div>
-            )}
-            {error && (
-              <div className="rounded-input border border-error/30 bg-error/10 px-3 py-2 text-sm text-error">
-                {error}
-              </div>
-            )}
-            {connected && isEmpty && !sessionId && (
-              <WorkflowStarters onPick={(p) => void onSend(p)} />
-            )}
-            {historyLoading && <ThreadSkeleton />}
-            {!historyLoading && thread && <BlockList blocks={thread.blocks} handlers={handlers} />}
-            {working && (
-              // Typing-indicator at the bottom of the conversation: the message
-              // just echoed above it, so the user always sees the send is alive.
-              <div className="flex items-center gap-2 text-sm text-muted">
-                <Loader2 size={14} className="animate-spin" />
-                {activeRequest
-                  ? "Paused — the agent needs your answer below"
-                  : sending && !currentId
-                    ? "Starting the session in its folder…"
-                    : "Working…"}
-              </div>
-            )}
-          </div>
-        </div>
+  // focus → URL: reflect the focused session in the address bar (switching
+  // panes, or a draft's first send binding a new id). Only ever navigates TO a
+  // real session, never back to bare "/live" — so it can never clobber a
+  // deep-linked/reloaded URL before URL→focus binds it (the loop the old
+  // single-pane page avoided by reading the param directly). Draft transitions
+  // (/new, /clear) navigate to "/live" explicitly where they happen. Push (not
+  // replace) so a new conversation adds a history entry (Back works).
+  useEffect(() => {
+    if (!focusedSid) return;
+    // The effect above may have just moved the focus in this same commit (a
+    // link to a session other than the restored layout's): this render's
+    // value is then stale, and following it sent the address — and the link —
+    // back to the old session. The next render brings the new one.
+    const st = useLayoutStore.getState();
+    const now = st.tree && st.focusedLeafId ? findLeaf(st.tree, st.focusedLeafId)?.sessionId : null;
+    if (now !== focusedSid) return;
+    const want = `/live/${focusedSid}`;
+    if (location.pathname !== want) navigate(want);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedSid]);
 
-        <div className="px-8 pb-5 pt-2">
-          <div className="mx-auto max-w-[760px] space-y-3">
-            {activeRequest && (
-              <InteractionPrompt
-                question={activeQuestion}
-                permission={activeQuestion ? undefined : activePermission}
-                origin={requestOrigin}
-                onAnswer={(id, answers) => void answerQuestion(id, answers)}
-                onReject={(id) => void rejectQuestion(id)}
-                onPermission={(id, reply) => void replyPermission(id, reply)}
-              />
-            )}
-            <Composer
-              onSend={onSend}
-              onRunShell={(c) => void onRunShell(c)}
-              onRunCommand={(n, a) => void onRunCommand(n, a)}
-              commands={commands}
-              disabled={!connected || working}
-              placeholder={
-                working ? "Waiting for the reply…" : connected ? "Ask anything" : "Connect to chat"
-              }
-            />
-          </div>
-        </div>
-      </div>
+  // Load history for every OTHER visible pane (the focused one loads via
+  // openSession). Without this a restored/tiled background pane shows a skeleton
+  // until clicked. loadHistory no-ops when already loaded, so this is cheap.
+  useEffect(() => {
+    if (!connected || singlePane || !tree) return;
+    for (const l of leaves(tree)) {
+      if (l.sessionId && l.sessionId !== focusedSid) void loadHistory(l.sessionId);
+    }
+  }, [tree, connected, singlePane, focusedSid, loadHistory]);
 
-      {activeArtifact && (
-        <div className="hidden w-[46%] max-w-[720px] shrink-0 lg:block">
-          <InspectorShell
-            inspector={fileInspectorFromBlock(activeArtifact)}
-            onClose={closeArtifact}
-            onEvaluate={onEvaluate}
-          />
-        </div>
-      )}
-      {!activeArtifact && showFiles && (
-        <div className="hidden w-[46%] max-w-[720px] shrink-0 border-l border-border bg-surface lg:block">
-          <SessionFilesPane onClose={() => setShowFiles(false)} />
-        </div>
-      )}
-    </div>
+  // focus → runtime: bind the single directory-scoped stream to the focused
+  // session (cross-folder opens restart the sidecar). A draft focus resets to a
+  // blank draft only if a real session was current — never wiping a just-written
+  // /clear thread (currentId is already null then).
+  useEffect(() => {
+    if (focusedSid) {
+      void openSession(focusedSid);
+    } else if (useRuntimeStore.getState().currentId) {
+      // View-only reset: re-blanking a pane must not reroute the next session
+      // out of the project the user picked (#69).
+      resetDraftView();
+    }
+  }, [focusedSid, connected, sessionDir, openSession, resetDraftView]);
+
+  // One backstop poll for the whole layout: if any pane's session.idle or
+  // compaction end was lost (SSE reconnect windows, a folder off screen),
+  // re-check the server so no spinner outlives its turn.
+  useEffect(() => {
+    if (runningCount === 0) return;
+    const timer = window.setInterval(() => void reconcileRunning(), 15_000);
+    return () => window.clearInterval(timer);
+  }, [runningCount, reconcileRunning]);
+
+  // Drop tiled panes whose session was deleted, collapsing toward one pane.
+  // The list is only a recent window (and can come back partial while the
+  // runtime starts), so a pane's session missing from it is asked about
+  // directly; only a confirmed deletion closes the pane.
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    const listed = new Set(sessions.map((s) => s.id));
+    const missing = new Set<string>();
+    for (const g of useLayoutStore.getState().groups) {
+      if (!g.tree) continue;
+      for (const l of leaves(g.tree)) if (l.sessionId && !listed.has(l.sessionId)) missing.add(l.sessionId);
+    }
+    if (missing.size === 0) return;
+    let cancelled = false;
+    void useRuntimeStore
+      .getState()
+      .findDeletedSessions([...missing])
+      .then((gone) => {
+        if (!cancelled && gone.size > 0) pruneSessions(gone);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessions, pruneSessions]);
+
+  // File Screens under their projects once both lists are in: Screens saved
+  // before Screens had projects, and those of a project that was removed.
+  const projects = useRuntimeStore((s) => s.projects);
+  const projectsLoaded = useRuntimeStore((s) => s.projectsLoaded);
+  // Orphans only on the first complete list: later lists can lag a project
+  // that is being created (see `reconcileProjects`); in-app removals are
+  // handled where they happen (`releaseProject`).
+  const orphansJudged = useRef(false);
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    const orphans = !orphansJudged.current;
+    orphansJudged.current = true;
+    useLayoutStore
+      .getState()
+      .reconcileProjects(
+        new Set(projects.map((p) => p.id)),
+        (g) => projectIdForGroup(g, sessions, projects),
+        orphans,
+      );
+  }, [projectsLoaded, projects, sessions]);
+
+  // Screens the user has been in lately, newest first — the ones kept mounted.
+  const [recent, setRecent] = useState<string[]>([activeGroupId]);
+  useEffect(() => {
+    setRecent((r) => recentScreens(r, activeGroupId, MOUNTED_SCREENS));
+  }, [activeGroupId]);
+  // The active screen is always in, even on the render before the effect above
+  // has seen it. A closed screen falls out on its own with `groups`.
+  const live = useMemo(
+    () => [activeGroupId, ...recent].filter((id, i, all) => all.indexOf(id) === i)
+      .filter((id) => groups.some((g) => g.id === id)),
+    [activeGroupId, recent, groups],
   );
-}
-
-/** Loading placeholder mirroring the thread's real shapes: a user card, agent
- *  text lines, a quiet tool row — so the page never sits blank while history
- *  loads and nothing jumps when the content arrives. */
-function ThreadSkeleton() {
-  return (
-    <div className="animate-pulse space-y-4" aria-hidden>
-      <div className="h-11 rounded-card bg-surface-2" />
-      <div className="space-y-2.5 px-1 pt-1">
-        <div className="h-3.5 w-11/12 rounded bg-surface-2" />
-        <div className="h-3.5 w-4/5 rounded bg-surface-2" />
-        <div className="h-3.5 w-2/3 rounded bg-surface-2" />
+  const mounted = useMemo(() => new Set(live), [live]);
+  // The Screen on display changes in the frame of the click. Telling the panes
+  // of both Screens which one is on display re-renders every conversation in
+  // them (40-100ms for one with a long thread, measured 2026-12-28), so that
+  // follows as a transition, which React interrupts for the next click.
+  const shownGroupId = useDeferredValue(activeGroupId);
+  // Panes whose content has been shown. A pane new to the window (on a Screen
+  // visited for the first time, or just added) is a skeleton in the frame of
+  // the click, and its content comes after that frame is painted, one pane per
+  // frame, the focused one first: building a conversation and laying out its
+  // thread is the expensive part, and all at once it held the next click for
+  // hundreds of milliseconds.
+  const [shownLeaves, setShownLeaves] = useState<ReadonlySet<string>>(
+    () => new Set(tree ? leaves(tree).map((l) => l.id) : []),
+  );
+  const nextLeaf = useMemo(
+    () => revealOrder(tree ? leaves(tree).map((l) => l.id) : [], focusedLeafId, shownLeaves)[0],
+    [tree, focusedLeafId, shownLeaves],
+  );
+  useEffect(() => {
+    if (!nextLeaf) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A timeout from inside a frame callback runs after that frame's paint.
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(() => startTransition(() => setShownLeaves((s) => new Set(s).add(nextLeaf))));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [nextLeaf]);
+  // A Screen dropped past MOUNTED_SCREENS is built again from skeletons.
+  useEffect(() => {
+    const kept = new Set(groups.filter((g) => mounted.has(g.id) && g.tree).flatMap((g) => leaves(g.tree!).map((l) => l.id)));
+    setShownLeaves((s) => ([...s].every((id) => kept.has(id)) ? s : new Set([...s].filter((id) => kept.has(id)))));
+  }, [groups, mounted]);
+  /** Phone: where the pane on display puts its tools, and the box it is in. */
+  const [toolSlot, setToolSlot] = useState<HTMLElement | null>(null);
+  const paneBox = useRef<HTMLDivElement>(null);
+  // Phone: no tiling. One bar names the pane on display and reaches every
+  // other (see MobileScreenBar), then the chosen pane alone, or the onboarding
+  // if the Screen is empty. The Screens are the same ones as anywhere else;
+  // only one pane of each fits.
+  if (singlePane) {
+    return (
+      <div className="flex h-full min-w-0 flex-col">
+        <MobileScreenBar
+          onToolSlot={setToolSlot}
+          paneMenuTarget={() => paneBox.current?.querySelector<HTMLElement>(`[${PANE_MENU_ATTR}]`) ?? null}
+        />
+        <div ref={paneBox} className="min-h-0 flex-1">
+          {/* The same pane as on the desktop, so a terminal or the file tree
+              shows as itself, not as a conversation. */}
+          <MobileToolSlot.Provider value={toolSlot}>
+            {focusedLeaf ? <Leaf key={focusedLeaf.id} leaf={focusedLeaf} zoom={1} focused active laidOut solo /> : <EmptyGroup />}
+          </MobileToolSlot.Provider>
+        </div>
       </div>
-      <div className="ml-2 h-4 w-2/5 rounded bg-surface-2 opacity-60" />
-      <div className="h-11 rounded-card bg-surface-2" />
-      <div className="space-y-2.5 px-1 pt-1">
-        <div className="h-3.5 w-5/6 rounded bg-surface-2" />
-        <div className="h-3.5 w-3/5 rounded bg-surface-2" />
+    );
+  }
+  // Desktop: the group tab strip owns the window titlebar; below it, the pane
+  // tree, or the drag-a-session onboarding for an empty group.
+  return (
+    <div className="flex h-full min-w-0 flex-col">
+      <GroupTabs />
+      {/* Every Screen visited lately stays mounted. Switching used to swap the
+          whole tree, so each pane was torn down and rebuilt: every message
+          re-parsed, every scroll position and unsent line restored from
+          scratch. The hidden ones are warm (see `screenVisibility`): they keep
+          their layout boxes, so revealing one costs a paint and nothing inside
+          it is measured again (see `laidOut`).
+
+          (An earlier attempt kept them PAINTED too, `opacity-0` on its own
+          compositing layer, hoping the flip would be compositor-only. The
+          probe said otherwise: paint stayed 40-60ms, so WebKit does not keep
+          raster for a fully transparent layer.)
+
+          Beyond MOUNTED_SCREENS the oldest is dropped entirely: a workbench can
+          accumulate Screens without limit. */}
+      <div className="relative min-h-0 flex-1">
+        {groups.map((g) => {
+          const isActive = g.id === activeGroupId;
+          if (!mounted.has(g.id)) return null;
+          return (
+            <div
+              key={g.id}
+              // A warm Screen keeps its React state AND its DOM, so switching
+              // back is instant. `invisible` did that by keeping it laid out —
+              // which meant every reflow of the window (dragging the sidebar,
+              // resizing it, resizing the window) re-laid-out every pane of
+              // every warm Screen, terminals and editors included. That is what
+              // made the sidebar divider crawl.
+              //
+              // `content-visibility: hidden` keeps the subtree and its state
+              // while skipping its layout entirely, which is exactly what a
+              // warm-but-hidden Screen wants.
+              {...screenVisibility(isActive)}
+            >
+              {g.tree ? (
+                <PaneTree group={g} active={g.id === shownGroupId} laidOut shown={shownLeaves} />
+              ) : isActive ? (
+                <EmptyGroup />
+              ) : null}
+            </div>
+          );
+        })}
       </div>
     </div>
-  );
-}
-
-function ConnBadge({ status }: { status: string }) {
-  const tone = status === "ready" ? "text-ok" : status === "error" ? "text-error" : "text-muted";
-  return (
-    <span className={cn("flex items-center gap-1.5 text-xs", tone)} title={`OpenCode · ${status}`}>
-      <span
-        className={cn(
-          "h-1.5 w-1.5 rounded-full",
-          status === "ready" ? "bg-ok" : status === "error" ? "bg-error" : "bg-muted",
-          status === "connecting" && "animate-pulse",
-        )}
-      />
-      {/* Ready is the norm — a green dot says it all (hover for detail). Text
-          appears only for states that need attention. */}
-      {status !== "ready" && <>OpenCode · {status}</>}
-    </span>
   );
 }

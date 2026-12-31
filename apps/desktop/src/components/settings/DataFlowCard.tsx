@@ -1,4 +1,8 @@
+import type { ReactNode } from "react";
 import { HardDrive, Send } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { cn } from "@/lib/cn";
+import { Section } from "./Section";
 
 /**
  * Plain-language disclosure of what stays local vs. what is sent to the model
@@ -6,46 +10,60 @@ import { HardDrive, Send } from "lucide-react";
  * architecture — when behavior changes, change this copy in the same commit.
  */
 export function DataFlowCard({ model, workspace }: { model: string | null; workspace: string | null }) {
+  const { t } = useTranslation(["settings", "common"]);
+  /* eslint-disable i18next/no-literal-string -- `tone` is an internal enum for the dot color, not display text */
   return (
-    <section className="mt-5 rounded-card border border-border bg-surface shadow-card">
-      <header className="border-b border-border px-5 py-3">
-        <h2 className="font-serif text-[15px] text-text">Privacy &amp; data flow</h2>
-        <p className="mt-0.5 text-xs text-muted">
-          What stays on this machine, and exactly what leaves it.
-        </p>
-      </header>
-      <div className="grid gap-5 px-5 py-4 sm:grid-cols-2">
-        <div>
-          <div className="flex items-center gap-1.5 text-[13px] font-medium text-text">
-            <HardDrive size={14} className="text-ok" /> Stays on this machine
+    <Section title={t("dataFlow.title")} hint={t("dataFlow.subtitle")}>
+      <div className="grid gap-x-6 py-1 sm:grid-cols-2">
+        <div className="sm:pr-6">
+          <div className="mb-1 flex items-center gap-2.5">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[9px] bg-ok/15 text-ok">
+              <HardDrive size={15} />
+            </span>
+            <span className="text-[13px] font-semibold text-text">{t("dataFlow.local.heading")}</span>
           </div>
-          <ul className="mt-2 list-disc space-y-1.5 pl-4 text-[13px] leading-relaxed text-muted">
-            <li>
-              Your workspace files and raw data
-              {workspace && <span className="font-mono text-xs"> ({workspace})</span>}.
-            </li>
-            <li>Code execution — the Python kernel and Jupyter run locally; datasets are processed here, never uploaded in bulk.</li>
-            <li>Session history and provenance records, in the app's private data folder.</li>
-            <li>Provider keys and login tokens — an app-private file readable only by your account; never written to the workspace, provenance, logs, or exports.</li>
-          </ul>
+          <Item tone="ok">
+            {t("dataFlow.local.workspaceFiles")}
+            {workspace && <span className="font-mono text-[11px]"> ({workspace})</span>}.
+          </Item>
+          <Item tone="ok">{t("dataFlow.local.codeExecution")}</Item>
+          <Item tone="ok">{t("dataFlow.local.sessionHistory")}</Item>
+          <Item tone="ok">{t("dataFlow.local.providerKeys")}</Item>
         </div>
-        <div>
-          <div className="flex items-center gap-1.5 text-[13px] font-medium text-text">
-            <Send size={14} className="text-warn" /> Sent to your model provider
-            <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-muted">
-              {model ?? "no model configured"}
+        <div className="mt-5 border-t border-faint pt-4 sm:mt-0 sm:border-l sm:border-t-0 sm:pl-6 sm:pt-0">
+          <div className="flex items-center gap-2.5">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[9px] bg-warn/15 text-warn">
+              <Send size={15} />
+            </span>
+            <span className="text-[13px] font-semibold text-text">{t("dataFlow.remote.heading")}</span>
+          </div>
+          <div className="mb-1 mt-1.5">
+            <span className="inline-block max-w-full break-all rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11px] text-muted">
+              {model ?? t("dataFlow.remote.noModel")}
             </span>
           </div>
-          <ul className="mt-2 list-disc space-y-1.5 pl-4 text-[13px] leading-relaxed text-muted">
-            <li>Your messages, and the file contents / command output the agent reads to do the task you asked for.</li>
-            <li>Nothing is sent in the background — data leaves only during a conversation turn.</li>
-            <li>What the provider retains is governed by its own data policy.</li>
-          </ul>
-          <p className="mt-2 text-xs text-muted">
-            Skills and MCP servers you add may make their own network calls — review them before installing.
-          </p>
+          <Item tone="warn">{t("dataFlow.remote.messages")}</Item>
+          <Item tone="warn">{t("dataFlow.remote.notBackground")}</Item>
+          <Item tone="warn">{t("dataFlow.remote.providerPolicy")}</Item>
+          <Item tone="muted">{t("dataFlow.skillsHint")}</Item>
         </div>
       </div>
-    </section>
+    </Section>
+  );
+  /* eslint-enable i18next/no-literal-string */
+}
+
+/** One data-flow line: a semantic dot + text, hairline-separated from its sibling. */
+function Item({ tone, children }: { tone: "ok" | "warn" | "muted"; children: ReactNode }) {
+  return (
+    <div className="flex gap-2.5 py-2.5 text-[12.5px] leading-relaxed text-muted [&+&]:border-t [&+&]:border-faint">
+      <span
+        className={cn(
+          "mt-[7px] h-[5px] w-[5px] shrink-0 rounded-full",
+          tone === "ok" ? "bg-ok" : tone === "warn" ? "bg-warn" : "bg-muted",
+        )}
+      />
+      <span>{children}</span>
+    </div>
   );
 }

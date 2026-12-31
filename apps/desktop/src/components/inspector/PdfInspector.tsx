@@ -1,26 +1,40 @@
 import { useRef } from "react";
 import { X } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import type { PdfInspector as PdfInspectorT } from "@ai4s/shared";
 import { useScrollMemory } from "@/lib/scrollMemory";
+import { PANE_HEADER, PaneTitlebarInset, PANE_ICON_BUTTON } from "./RightPane";
 
-export function PdfInspector({ data, onClose }: { data: PdfInspectorT; onClose: () => void }) {
+export function PdfInspector({
+  data,
+  onClose,
+  controls,
+}: {
+  data: PdfInspectorT;
+  onClose: () => void;
+  /** Pane-level header buttons (e.g. maximize), rendered before Close. */
+  controls?: React.ReactNode;
+}) {
+  const { t } = useTranslation(["inspector", "common"]);
   const { doc } = data;
   // Reading position, restored when this document is reopened.
   const scrollRef = useRef<HTMLDivElement>(null);
   const onScroll = useScrollMemory(scrollRef, `pdf:${data.title}`);
   return (
     <div className="flex h-full flex-col">
-      <header className="flex items-center gap-2 border-b border-border px-4 py-3">
+      <header className={PANE_HEADER}>
+        <PaneTitlebarInset />
         <span className="text-sm font-medium text-text">{data.title}</span>
         <div className="flex-1" />
-        <button className="text-muted hover:text-text" aria-label="Close inspector" onClick={onClose}>
-          <X size={16} />
+        {controls}
+        <button className={PANE_ICON_BUTTON} aria-label={t("shell.closeInspector")} onClick={onClose}>
+          <X size={13} strokeWidth={1.5} />
         </button>
       </header>
 
       <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto bg-surface-2 p-6">
         {/* Styled HTML facsimile of the compiled PDF (real pdf.js deferred). */}
-        <article className="mx-auto max-w-[620px] rounded-sm bg-white px-10 py-10 font-serif text-[13px] leading-relaxed text-[#1a1a1a] shadow-card">
+        <article className="mx-auto select-text max-w-[620px] rounded-sm bg-white px-10 py-10 font-serif text-[13px] leading-relaxed text-[#1a1a1a] shadow-card">
           <h1 className="text-center text-[19px] font-semibold leading-snug">{doc.title}</h1>
           {doc.subtitle && (
             <p className="mt-1 text-center text-[15px] italic">{doc.subtitle}</p>

@@ -35,12 +35,20 @@ export async function kernelExecute(
   return invoke<ExecResult>("kernel_execute", { code, language, notebook, root });
 }
 
-/** Restart the local kernel(s) — e.g. after switching workspace folder so the
- *  next run spawns in the new directory. No-op outside the desktop app. */
-export async function kernelReset(): Promise<void> {
+/**
+ * Restart local kernel(s). With `notebook`, exactly that notebook's kernel is
+ * killed (the Stop button on a hung cell — always returns promptly, even while
+ * a cell is blocked mid-run); with no arguments, everything — e.g. after
+ * switching workspace folder. No-op outside the desktop app.
+ */
+export async function kernelReset(
+  language?: KernelLanguage,
+  notebook?: string,
+  root?: FileRoot,
+): Promise<void> {
   if (!isTauri) return;
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("kernel_reset", {});
+  await invoke("kernel_reset", { language, notebook, root });
 }
 
 /** Render a kernel result as the text shown under a notebook cell. */
@@ -49,5 +57,8 @@ export function formatExecResult(r: ExecResult): string {
   const parts: string[] = [];
   if (r.stdout) parts.push(r.stdout.trimEnd());
   if (r.result !== null) parts.push(r.result);
-  return parts.join("\n") || "(no output)";
+  // Empty, not "(no output)": a cell that printed nothing shows nothing, as in
+  // Jupyter. That it RAN is carried by its `[n]` execution count instead —
+  // putting words in the output pane made every `import` look like it failed.
+  return parts.join("\n");
 }

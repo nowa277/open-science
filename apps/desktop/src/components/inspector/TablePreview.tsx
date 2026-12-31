@@ -1,3 +1,6 @@
+import { useTranslation } from "react-i18next";
+import { HSCROLL_ATTR } from "@/lib/wheelChain";
+
 // Shared tabular preview: first row of data is the header (csv and xlsx alike).
 export interface TableData {
   columns: string[];
@@ -6,9 +9,17 @@ export interface TableData {
 }
 
 export function TablePreview({ table }: { table: TableData }) {
+  const { t } = useTranslation(["inspector", "common"]);
   return (
     <div className="p-3">
-      <div className="overflow-x-auto rounded-input border border-border bg-surface">
+      {/* `overflow-y-hidden` keeps this a horizontal scroller only — otherwise
+          CSS promotes the other axis to `auto` and the table swallows the
+          pane's vertical wheel. The marker returns WebKit's latched trackpad
+          gestures to the pane as well (lib/wheelChain). */}
+      <div
+        {...{ [HSCROLL_ATTR]: "" }}
+        className="overflow-x-auto overflow-y-hidden"
+      >
         <table className="w-full border-collapse text-sm">
           <thead>
             <tr className="border-b border-border text-left text-muted">
@@ -33,7 +44,9 @@ export function TablePreview({ table }: { table: TableData }) {
         </table>
       </div>
       {table.truncated && (
-        <div className="py-2 text-center text-xs text-muted">Showing the first {table.rows.length} rows</div>
+        <div className="py-2 text-center text-xs text-muted">
+          {t("table.showingFirstRows", { count: table.rows.length })}
+        </div>
       )}
     </div>
   );
